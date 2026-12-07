@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -17,7 +18,9 @@ import (
 	"github.com/libp2p/zeroconf/v2"
 
 	"github.com/HuskerMinion/techo5/echod/internal/config"
+	"github.com/HuskerMinion/techo5/echod/internal/hardware/metrics"
 	"github.com/HuskerMinion/techo5/echod/internal/lib/deckwire"
+	"github.com/HuskerMinion/techo5/echod/internal/lib/dnstext"
 )
 
 // The computers a deck is paired with, each running the TECHO5 Deck agent. A button press dials the
@@ -211,7 +214,8 @@ func FindComputers(ctx context.Context) []Found {
 			if e.Port != deckwire.Port {
 				addr = net.JoinHostPort(addr, strconv.Itoa(e.Port))
 			}
-			name := strings.ReplaceAll(e.Instance, `\ `, " ")
+			// The instance name arrives zone-file escaped: "\ " for a space, \DDD for a letter outside ASCII.
+			name := dnstext.Unescape(e.Instance)
 			if !slices.ContainsFunc(out, func(f Found) bool { return f.Addr == addr }) {
 				out = append(out, Found{Name: name, Addr: addr})
 			}
@@ -219,8 +223,16 @@ func FindComputers(ctx context.Context) []Found {
 	}()
 	look, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
+	var opts []zeroconf.ClientOption
+	if ifaces := metrics.MulticastInterfaces(); len(ifaces) > 0 {
+		opts = append(opts, zeroconf.SelectIfaces(ifaces))
+	} else if runtime.GOOS == "android" {
+		closeQuietly(entries)
+		<-done
+		return out
+	}
 	// Browse closes entries when it returns, however it ends (see announce/peers.go).
-	if err := zeroconf.Browse(look, deckwire.Service, "local.", entries); err != nil {
+	if err := zeroconf.Browse(look, deckwire.Service, "local.", entries, opts...); err != nil {
 		slog.Info("deck: looking for computers failed", "err", err)
 		closeQuietly(entries)
 	}
@@ -239,7 +251,7 @@ func closeQuietly(ch chan *zeroconf.ServiceEntry) {
 func (f *Feature) pcDo(b config.DeckButton) error {
 	c, ok := config.Get().Deck.Computer(b.Computer)
 	if !ok {
-		return fmt.Errorf("deck: no computer called %q is paired", b.Computer)
+		return unpairedError{b.Computer}
 	}
 	op := map[config.DeckAction]string{config.DeckPCKeys: deckwire.OpKeys, config.DeckPCType: deckwire.OpType,
 		config.DeckPCOpen: deckwire.OpOpen, config.DeckPCRun: deckwire.OpRun}[b.Action]

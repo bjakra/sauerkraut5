@@ -25,6 +25,7 @@ import (
 	"github.com/HuskerMinion/techo5/echod/internal/component"
 	"github.com/HuskerMinion/techo5/echod/internal/config"
 	"github.com/HuskerMinion/techo5/echod/internal/feature/bluetooth"
+	"github.com/HuskerMinion/techo5/echod/internal/feature/sendspin"
 	"github.com/HuskerMinion/techo5/echod/internal/feature/wakeword"
 	"github.com/HuskerMinion/techo5/echod/internal/feature/web"
 	"github.com/HuskerMinion/techo5/echod/internal/hardware/led"
@@ -60,6 +61,8 @@ type API struct {
 	handler esphome.Handler
 
 	reconnect chan struct{}
+	// relist is a Relist asked for since the lists were last read.
+	relist    atomic.Bool
 	announced sync.Once
 
 	// clients is the connections open now (clients.go).
@@ -71,6 +74,10 @@ type API struct {
 	nextPSK *esphome.PSK
 	key     *esphome.PSK
 	unkeyed bool
+
+	// firstWindow is closed when adoptOnFirstStart's wait for a network is over (adopt_first.go);
+	// nil when it started none.
+	firstWindow chan struct{}
 
 	// keyed is what kind of key is in force, for the mDNS record (mdns.go): keyNone (plaintext),
 	// keyZero (the all-zeros key a Home Assistant may replace, adopt.go) or keyReal.
@@ -110,6 +117,9 @@ func (a *API) serverFor(k *esphome.PSK) *esphome.Server {
 	// Home Assistant adding the device after that finds the device in it.
 	info := a.info
 	info.SuggestedArea = config.Get().Home.Area
+	// What the voice satellite can do likewise: the speaker is offered only once a reply could not be
+	// fetched from its url (voice.Offer), and the device reconnects for the change.
+	info.VoiceFeatures = voiceFeatures()
 	return &esphome.Server{
 		Addr:         a.addr,
 		WriteTimeout: writeTimeout,
@@ -146,6 +156,7 @@ func Get() *API {
 	once.Do(func() {
 		shared = &API{reconnect: make(chan struct{}, 1)}
 		component.Reconnect.Listen(func(struct{}) { shared.Reconnect() })
+		component.Relist.Listen(func(struct{}) { shared.relist.Store(true) })
 		component.Fire.Listen(func(e component.Event) { shared.fire(e) })
 		component.CallService.Listen(func(c component.Call) { shared.call(c) })
 	})
@@ -158,7 +169,9 @@ func (a *API) call(c component.Call) {
 	srv := a.server()
 	if srv == nil || a.clients.Load() == 0 {
 		// Nobody to send it to: Broadcast would send it to no one and say nothing.
-		slog.Info("home assistant action not called: Home Assistant is not connected", "service", c.Service)
+		if !c.Quiet {
+			slog.Info("home assistant action not called: Home Assistant is not connected", "service", c.Service)
+		}
 		if c.Unheard != nil {
 			c.Unheard()
 		}
@@ -171,9 +184,11 @@ func (a *API) call(c component.Call) {
 		}
 		return out
 	}
-	req := &api.HomeassistantActionRequest{Service: c.Service, Data: pairs(c.Data), DataTemplate: pairs(c.Templates)}
+	req := &api.HomeassistantActionRequest{Service: c.Service, Data: pairs(c.Data), DataTemplate: pairs(c.Templates), CallId: c.CallID}
 	if err := srv.Broadcast(req); err != nil {
 		slog.Warn("calling a home assistant action failed", "service", c.Service, "err", err)
+	} else if c.Quiet {
+		slog.Debug("home assistant action called", "service", c.Service)
 	} else {
 		slog.Info("home assistant action called", "service", c.Service, "data", c.Data, "templates", c.Templates)
 	}
@@ -190,6 +205,9 @@ func (a *API) Start(ctx context.Context) error {
 	}
 	psk = a.resumeAdoption(psk)
 	psk = a.firstStart(psk)
+	// A device installed with --let-home-assistant-add serves with the zero key from here until a
+	// Home Assistant sets one: the window the marker turns into once there is a network bounds it.
+	a.adoptOnFirstStart(ctx, psk)
 	a.mu.Lock()
 	a.useKey(psk)
 	a.mu.Unlock()
@@ -199,11 +217,7 @@ func (a *API) Start(ctx context.Context) error {
 	}
 
 	device := config.Get().Device
-	ents := esphome.NewEntities()
-	if err := ents.Add(heard(component.Default().Entities())...); err != nil {
-		return err
-	}
-	if err := ents.AddActions(heardActions(component.Default().Actions())...); err != nil {
+	if err := a.list(); err != nil {
 		return err
 	}
 
@@ -222,20 +236,71 @@ func (a *API) Start(ctx context.Context) error {
 		ProjectName:       layout.Manufacturer + "." + layout.Model,
 		Version:           layout.Version,
 		ESPHomeVersion:    ESPHomeCompat,
-		VoiceFeatures:     voiceFeatures(),
 		BluetoothFeatures: bluetooth.Get().Features(),
 		// Home Assistant links the device's page to its web port (techo5-dot#24): the setup page and
 		// the rest, each served only while its switch is on.
 		WebserverPort: web.Port,
 
 		Devices: subDevices(device.Name),
+
+		// Home Assistant hands the Sendspin pairing token to Music Assistant, which pairs with the
+		// device without anyone typing it in (#679).
+		Sendspin: sendspinPairing,
+	}
+	a.srv.Store(a.serverFor(psk))
+	return nil
+}
+
+// list reads the entities and actions from the components and makes the handler that serves them. It
+// runs at start and again between two spells of serving when something asked (component.Relist).
+func (a *API) list() error {
+	ents := esphome.NewEntities()
+	addEach(ents, heard(component.Default().Entities()))
+	if err := ents.AddActions(heardActions(component.Default().Actions())...); err != nil {
+		return err
 	}
 	// The handlers components answer for themselves rather than through an entity: the voice
 	// satellite's pipeline traffic, and the Bluetooth proxy's subscribe and set-mode messages.
-	// Describers go first so what they add to the entity list lands before the library's Done.
-	a.handler = esphome.Chain(append(append(component.Default().Describers(), ents), component.Default().Handlers()...)...)
-	a.srv.Store(a.serverFor(psk))
+	// Describers go first so what they add to the entity list lands before the library's Done, after
+	// the watch on a connection that lists the entities and never asks for their states (listed.go).
+	handlers := append([]esphome.Handler{newUnsubscribed()}, component.Default().Describers()...)
+	a.handler = esphome.Chain(append(append(handlers, ents), component.Default().Handlers()...)...)
 	return nil
+}
+
+// addEach adds entities one at a time, leaving out one whose key another already has, and saying so
+// once for each: an add-on's entity named so that its object id is another's (two add-ons whose ids
+// differ only by a dash and an underscore, say) must cost that entity, never the whole link to Home
+// Assistant, which a batch refused for one duplicate would.
+func addEach(ents *esphome.Entities, list []esphome.Entity) {
+	for _, e := range list {
+		if err := ents.Add(e); err != nil {
+			dupOnce.Do(e.Object(), func() {
+				slog.Warn("an entity is left out: another has the same key", "object", e.Object(), "err", err)
+			})
+		}
+	}
+}
+
+// dupOnce says each left-out entity once while the daemon runs.
+var dupOnce onceEach
+
+type onceEach struct {
+	mu   sync.Mutex
+	seen map[string]bool
+}
+
+func (o *onceEach) Do(key string, f func()) {
+	o.mu.Lock()
+	first := !o.seen[key]
+	if o.seen == nil {
+		o.seen = map[string]bool{}
+	}
+	o.seen[key] = true
+	o.mu.Unlock()
+	if first {
+		f()
+	}
 }
 
 // nodeName is the ESPHome node's own name (layout.NodeName).
@@ -327,6 +392,13 @@ func (a *API) Run(ctx context.Context) error {
 		// Serve waits for its connections to end, so nothing is reading the entities now: what they say
 		// about themselves may change here (component.Between).
 		component.Between.Emit(struct{}{})
+		// An add-on installed or removed since asked for the lists to be read again: Home Assistant
+		// reads them on the next connection, which is this spell's.
+		if a.relist.Swap(false) {
+			if err := a.list(); err != nil {
+				slog.Error("reading the entities again failed; serving the ones before", "err", err)
+			}
+		}
 		a.srv.Store(a.nextServer())
 		slog.Info("serving again", "bluetooth", a.info.BluetoothFeatures)
 	}
@@ -453,4 +525,14 @@ func writePSK(path string, k esphome.PSK) error {
 		return err
 	}
 	return os.Rename(tmp, path)
+}
+
+// sendspinPairing is the Sendspin client as the library hands it to Home Assistant: a client switched
+// off hands out no token, only that it is off.
+func sendspinPairing() esphome.SendspinPairing {
+	id, token, on := sendspin.Pairing()
+	if !on {
+		return esphome.SendspinPairing{ClientID: id, Status: api.SendspinPairingTokenStatus_SENDSPIN_PAIRING_TOKEN_STATUS_DISABLED}
+	}
+	return esphome.SendspinPairing{ClientID: id, Token: token}
 }

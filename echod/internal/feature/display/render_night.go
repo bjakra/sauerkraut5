@@ -37,20 +37,34 @@ var nightInk = clockInk{nightRed, nightGhost, flipTop, flipLower, flipHinge, fli
 // nothing over it that has to be seen. Its red is the point, so a skin's filter is off for it
 // (unskinned).
 func (s scene) redClockFace() bool {
-	return s.redClock && s.phase == "idle" && s.call.Phase == phone.Idle && !s.setupAsking && !s.showVideoAsk &&
-		!s.showWifi && !s.bt.Pairing && !s.showCamera && !s.showAnnouncement && !s.showReminder &&
-		!(s.showDash && s.dashAsked)
+	return s.redClock && s.phase == "idle" && s.call.Phase == phone.Idle && !s.pin.open && !s.setupAsking && !s.showVideoAsk &&
+		!s.showWifi && !s.bt.Pairing && !s.showCamera && !s.showAnnouncement && !s.showReminder && !s.showCast &&
+		!(s.showDash && s.dashAsked) && (s.portal == nil || s.portal.page == portalNotice)
 }
 
 // redClockPage is the night as a clock alone.
 func (r *renderer) redClockPage(s scene) {
+	r.oneTint = true
+	defer func() { r.oneTint = false }()
 	fillCanvas(r.dst, color.Black)
+	if s.ring.any() {
+		r.nightRingingPage(s)
+		return
+	}
 	r.ink = nightInk
 	// With Night clock shows Next up and notifications, the clock keeps clear of the foot when there is
 	// something along it (render_night_info.go); with nothing, or the setting off, it is as it was.
 	area := r.dst.Rect
 	if reserve := r.nightInfoReserve(s); reserve > 0 {
 		area.Max.Y -= reserve
+	}
+	// With Night clock shows the next alarm, its line takes a band under the time and above that foot
+	// (night_alarm.go), and the clock keeps clear of it the same way.
+	var alarmBand image.Rectangle
+	alarmLine := nightAlarmLine(s)
+	if alarmLine != "" {
+		alarmBand = image.Rect(0, area.Max.Y-r.nightAlarmBand(), r.w, area.Max.Y)
+		area.Max.Y = alarmBand.Min.Y
 	}
 	shrunk := area != r.dst.Rect
 	switch s.redStyle {
@@ -69,7 +83,18 @@ func (r *renderer) redClockPage(s scene) {
 	default:
 		r.plainRedClock(s.now, (area.Min.Y+area.Max.Y)/2)
 	}
+	r.nightAlarmOver(s, alarmLine, alarmBand)
 	r.nightInfoOver(s)
+	r.addonCard(s)
+}
+
+// nightRingingPage is an alarm or a timer ringing over the night clock (#646): the ringing page, with
+// its Stop and Snooze buttons where the day's are, so a tap does there what it does by day. It is
+// drawn on black and then taken to the night red's tone, so nothing on it is brighter than the night
+// clock was and the room stays dark.
+func (r *renderer) nightRingingPage(s scene) {
+	r.ringingPage(s)
+	nightToneOnto(r.dst, r.dst, r.dst.Rect)
 }
 
 // plainRedClock is the time in dim red, centered top to bottom on cy.
@@ -311,15 +336,65 @@ func (r *renderer) flipCard(card image.Rectangle, i, inset int, now time.Time) {
 		p = min(float64(now.Sub(r.flip.at))/float64(flipFor), 1)
 	}
 	if from == shown || p >= 1 {
-		r.flipFace(card, shown, inset)
+		face := r.flipFaceKept(card, shown, inset)
+		draw.Draw(r.dst, card, face, face.Rect.Min, draw.Over)
 	} else {
 		r.flipTurning(card, from, shown, inset, p)
 	}
-	mid := card.Min.Y + card.Dy()/2
-	r.fillRect(image.Rect(card.Min.X, mid-r.s(2), card.Max.X, mid+r.s(2)), r.ink.split)
-	hw, hh := r.s(6), card.Dy()/9
-	r.roundRect(image.Rect(card.Min.X-hw, mid-hh/2, card.Min.X+r.s(2), mid+hh/2), r.s(3), r.ink.hinge)
-	r.roundRect(image.Rect(card.Max.X-r.s(2), mid-hh/2, card.Max.X+hw, mid+hh/2), r.s(3), r.ink.hinge)
+	hinges := r.flipKept(card, "\x00hinges", 0, func(card image.Rectangle) {
+		mid := card.Min.Y + card.Dy()/2
+		r.fillRect(image.Rect(card.Min.X, mid-r.s(2), card.Max.X, mid+r.s(2)), r.ink.split)
+		hw, hh := r.s(6), card.Dy()/9
+		r.roundRect(image.Rect(card.Min.X-hw, mid-hh/2, card.Min.X+r.s(2), mid+hh/2), r.s(3), r.ink.hinge)
+		r.roundRect(image.Rect(card.Max.X-r.s(2), mid-hh/2, card.Max.X+hw, mid+hh/2), r.s(3), r.ink.hinge)
+	})
+	hw := r.s(6)
+	draw.Draw(r.dst, card.Inset(-hw), hinges, hinges.Rect.Min, draw.Over)
+}
+
+// flipKey is one picture of a flip clock's kept between frames (flipKept): a card's face with its text,
+// or the split and hinges over it, at its size, in the ink and the clock face's figures it was drawn in.
+type flipKey struct {
+	text     string
+	w, h     int
+	inset    int
+	ink      clockInk
+	face     font.Face
+	hingeOut int
+}
+
+// flipKeepMost is how many kept pictures the flip clock holds: every figure, a blank, AM and PM and the
+// hinges, at two card sizes. Past it, they are all drawn afresh as they are next needed.
+const flipKeepMost = 32
+
+// flipKept is paint's picture of a card the size of card, drawn once on a clear ground and kept: a
+// minute's cards stand still, and a flip draws the same two faces thirty times a second, so the
+// figures are rasterized and stretched, and the rounded leaves filled, only when a card shows
+// something new, not on every frame. The picture is a little wider than card, by the hinges, and is
+// placed with its middle on the card's (draw it at card.Inset(-hinge width)).
+func (r *renderer) flipKept(card image.Rectangle, text string, inset int, paint func(card image.Rectangle)) *image.RGBA {
+	out := r.s(6)
+	k := flipKey{text, card.Dx(), card.Dy(), inset, r.ink, r.clock, out}
+	if img, ok := r.flipPics[k]; ok {
+		return img
+	}
+	if r.flipPics == nil || len(r.flipPics) >= flipKeepMost {
+		r.flipPics = map[flipKey]*image.RGBA{}
+	}
+	at := image.Rect(out, 0, out+card.Dx(), card.Dy())
+	img := image.NewRGBA(at.Inset(-out))
+	screen := r.dst
+	r.dst = img
+	paint(at)
+	r.dst = screen
+	r.flipPics[k] = img
+	return img
+}
+
+// flipFaceKept is card's face showing text, kept (flipKept), exactly as wide as the card.
+func (r *renderer) flipFaceKept(card image.Rectangle, text string, inset int) *image.RGBA {
+	img := r.flipKept(card, text, inset, func(card image.Rectangle) { r.flipFace(card, text, inset) })
+	return img.SubImage(img.Rect.Inset(r.s(6))).(*image.RGBA)
 }
 
 // flipFace draws a card's two leaves and text on them, set in from the top and bottom by inset percent
@@ -342,18 +417,25 @@ func (r *renderer) flipFace(card image.Rectangle, text string, inset int) {
 // In the first half the old top leaf folds down toward the split, darkening as it turns away; in the
 // second its back, which carries the new text's lower half, comes down over the old bottom.
 func (r *renderer) flipTurning(card image.Rectangle, from, to string, inset int, p float64) {
-	old := r.offscreen(card, func() { r.flipFace(card, from, inset) })
-	next := r.offscreen(card, func() { r.flipFace(card, to, inset) })
-	mid := card.Min.Y + card.Dy()/2
+	// The two faces are kept (flipKept), on a clear ground, so what is behind the card shows at their
+	// corners as it does on a card standing still. In them a card's top half is from 0 to half its
+	// height, wherever the card is on the screen.
+	old, next := r.flipFaceKept(card, from, inset), r.flipFaceKept(card, to, inset)
+	half := card.Dy() / 2
+	mid := card.Min.Y + half
 	upper := image.Rect(card.Min.X, card.Min.Y, card.Max.X, mid)
 	lower := image.Rect(card.Min.X, mid, card.Max.X, card.Max.Y)
-	draw.Draw(r.dst, upper, next, upper.Min, draw.Over)
-	draw.Draw(r.dst, lower, old, lower.Min, draw.Over)
+	top := image.Rect(old.Rect.Min.X, 0, old.Rect.Max.X, half)
+	bottom := image.Rect(old.Rect.Min.X, half, old.Rect.Max.X, card.Dy())
+	draw.Draw(r.dst, upper, next, top.Min, draw.Over)
+	draw.Draw(r.dst, lower, old, bottom.Min, draw.Over)
+	// The moving leaf is squeezed with the approximate scaler: it is in motion and shaded, and the
+	// exact one takes a buffer the size of the leaf on every frame.
 	if p < 0.5 {
 		fold := math.Cos(p * math.Pi) // 1 standing up, 0 edge on
 		leaf := image.Rect(upper.Min.X, mid-int(fold*float64(upper.Dy())), upper.Max.X, mid)
 		if !leaf.Empty() {
-			xdraw.BiLinear.Scale(r.dst, leaf, old, upper, xdraw.Over, nil)
+			xdraw.ApproxBiLinear.Scale(r.dst, leaf, old, top, xdraw.Over, nil)
 			r.shade(leaf, 1-fold)
 		}
 		return
@@ -361,7 +443,7 @@ func (r *renderer) flipTurning(card image.Rectangle, from, to string, inset int,
 	fold := -math.Cos(p * math.Pi) // 0 edge on, 1 lying flat on the lower leaf
 	leaf := image.Rect(lower.Min.X, mid, lower.Max.X, mid+int(fold*float64(lower.Dy())))
 	if !leaf.Empty() {
-		xdraw.BiLinear.Scale(r.dst, leaf, next, lower, xdraw.Over, nil)
+		xdraw.ApproxBiLinear.Scale(r.dst, leaf, next, bottom, xdraw.Over, nil)
 		r.shade(leaf, 1-fold)
 	}
 }
@@ -370,19 +452,6 @@ func (r *renderer) flipTurning(card image.Rectangle, from, to string, inset int,
 func (r *renderer) shade(b image.Rectangle, by float64) {
 	a := uint8(math.Round(min(max(by, 0), 1) * 190))
 	washOver(r.dst, b, color.RGBA{0, 0, 0, a})
-}
-
-// offscreen is what paint draws, over what the screen already has there, into a picture of just b,
-// not onto the screen: the corners of a card being turned show what is behind the card, black at
-// night, a photo or the weather art by day.
-func (r *renderer) offscreen(b image.Rectangle, paint func()) *image.RGBA {
-	img := image.NewRGBA(b)
-	draw.Draw(img, b, r.dst, b.Min, draw.Src)
-	screen := r.dst
-	r.dst = img
-	paint()
-	r.dst = screen
-	return img
 }
 
 // flipDigits draws s in box the way flip-clock figures look: each character in its own equal share of
@@ -430,11 +499,41 @@ func (r *renderer) digitHeight() int {
 }
 
 func (r *renderer) fillRect(b image.Rectangle, c color.Color) {
+	if r.over.record {
+		return // readable.go's first pass only notes where the words go; nothing reads its canvas
+	}
 	washOver(r.dst, b, c)
 }
 
-// roundRect fills b with its corners rounded to radius k.
+// roundRect fills b with its corners rounded to radius k. Only the bands of k rows at the top and the
+// foot, where the corners curve, go through the rasterizer; the rows between are washed (washOver). The
+// rasterizer's Over at full cover is the same arithmetic as the wash's table, so those rows come out the
+// same, at a fraction of the cost: a see-through panel over most of a 1920x1080 screen, rasterized
+// whole every second, was over 40% of a Skylight's daemon on the Weather clock style.
 func (r *renderer) roundRect(b image.Rectangle, k int, c color.Color) {
+	if r.over.record {
+		return // as fillRect
+	}
+	if k > 0 && 2*k < b.Dy() && 2*k <= b.Dx() {
+		q := float32(k)
+		top := image.Rect(b.Min.X, b.Min.Y, b.Max.X, b.Min.Y+k)
+		r.fillShape(top, c, func(z *vector.Rasterizer, w, h float32) {
+			z.MoveTo(0, q)
+			z.QuadTo(0, 0, q, 0)
+			z.LineTo(w-q, 0)
+			z.QuadTo(w, 0, w, q)
+		})
+		washOver(r.dst, image.Rect(b.Min.X, b.Min.Y+k, b.Max.X, b.Max.Y-k), c)
+		foot := image.Rect(b.Min.X, b.Max.Y-k, b.Max.X, b.Max.Y)
+		r.fillShape(foot, c, func(z *vector.Rasterizer, w, h float32) {
+			z.MoveTo(0, 0)
+			z.LineTo(w, 0)
+			z.QuadTo(w, q, w-q, q)
+			z.LineTo(q, q)
+			z.QuadTo(0, q, 0, 0)
+		})
+		return
+	}
 	r.fillShape(b, c, func(z *vector.Rasterizer, w, h float32) {
 		q := float32(k)
 		z.MoveTo(q, 0)
@@ -452,11 +551,21 @@ func (r *renderer) roundRect(b image.Rectangle, k int, c color.Color) {
 // fillShape fills the path drawn by path, in coordinates within box (w by h), in c, antialiased. The
 // rasterizer is only as big as the box.
 func (r *renderer) fillShape(box image.Rectangle, c color.Color, path func(z *vector.Rasterizer, w, h float32)) {
-	if box.Empty() {
+	if box.Empty() || r.over.record {
 		return
 	}
 	z := vector.NewRasterizer(box.Dx(), box.Dy())
 	path(z, float32(box.Dx()), float32(box.Dy()))
 	z.ClosePath()
-	z.Draw(r.dst, box, image.NewUniform(c), image.Point{})
+	if box.In(r.dst.Bounds()) {
+		z.Draw(r.dst, box, image.NewUniform(c), image.Point{})
+		return
+	}
+	// Partly off the canvas: the rasterizer writes where it is told, past the canvas's edge, so the
+	// shape goes through a mask and only its part on the canvas is laid down. Large words pushed a
+	// month's "+2 more" under the panel's foot, and this panicked.
+	mask := image.NewAlpha(image.Rect(0, 0, box.Dx(), box.Dy()))
+	z.Draw(mask, mask.Bounds(), image.Opaque, image.Point{})
+	on := box.Intersect(r.dst.Bounds())
+	draw.DrawMask(r.dst, on, image.NewUniform(c), image.Point{}, mask, on.Min.Sub(box.Min), draw.Over)
 }

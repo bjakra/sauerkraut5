@@ -140,16 +140,22 @@ func (r *renderer) agendaStyle(s scene, box image.Rectangle) {
 		// suffix by its own height. The step alone let a taller font's AM or PM reach up into the time;
 		// the screen's own font fits the step exactly, so with it nothing moves.
 		step := max(r.s(48), r.s(6)+capHeight(r.ampm))
-		r.text(r.ampm, suffix, box.Min.X, base+step, dateColor(amber))
+		r.text(r.ampm, suffix, box.Min.X, base+step, r.ampmInk())
 		base += step
 	}
 	day := r.styleFace(true, 34)
 	left := col - r.s(30) - box.Min.X
-	r.text(day, r.clipTo(day, locale.Weekday(s.now, screenLang()), left), box.Min.X, base+r.s(64), cream)
-	date := locale.MonthDay(s.now, screenLang())
-	r.text(r.small, r.clipTo(r.small, date, left), box.Min.X, base+r.s(108), dateColor(dim))
-	r.setDateAt(image.Rect(box.Min.X, base+r.s(30), col-r.s(30), base+r.s(118)))
-	if a := alarmSuffix(s); a != "" {
+	// The day, the date and an alarm under the time, each where the box has room for it: a short box (an
+	// add-on's card has the foot) leaves out the ones that would be drawn under it.
+	if r.lineFits(base+r.s(64), day, box) {
+		r.text(day, r.clipTo(day, locale.Weekday(s.now, screenLang()), left), box.Min.X, base+r.s(64), cream)
+	}
+	if r.lineFits(base+r.s(108), r.small, box) {
+		date := locale.MonthDay(s.now, screenLang())
+		r.text(r.small, r.clipTo(r.small, date, left), box.Min.X, base+r.s(108), dateColor(dim))
+		r.setDateAt(image.Rect(box.Min.X, base+r.s(30), col-r.s(30), base+r.s(118)))
+	}
+	if a := alarmSuffix(s); a != "" && r.lineFits(base+r.s(150), r.tiny, box) {
 		r.text(r.tiny, r.clipTo(r.tiny, strings.TrimPrefix(a, "  ·  "), left), box.Min.X, base+r.s(150), amber)
 	}
 
@@ -198,7 +204,10 @@ func (r *renderer) agendaStyle(s scene, box image.Rectangle) {
 			when = clockText(e.Start)
 		}
 		r.text(r.tiny, when, col, y, amber)
-		r.text(r.small, r.clipTo(r.small, e.Summary, box.Max.X-tx), tx, y, cream)
+		// A dot in the event's calendar color before its name, so whose event it is reads at a glance
+		// (#667); the name keeps its own color, which reads on every photo and theme.
+		nx := r.eventDot(s.style.eventColor(e), tx, y, r.small)
+		r.text(r.small, r.clipTo(r.small, e.Summary, box.Max.X-nx), nx, y, cream)
 		y += r.s(48)
 	}
 }
@@ -311,7 +320,7 @@ func (r *renderer) overlapStyle(s scene, box image.Rectangle) {
 	}
 	at := r.overlapClock(&r.figures, f, digits, box.Min.X+(box.Dx()-w-aw)/2, top+h, amber, cream, dim)
 	if ampm != "" {
-		r.text(af, ampm, at.Max.X+r.s(14), top+capHeight(af), dateColor(amber))
+		r.text(af, ampm, at.Max.X+r.s(14), top+capHeight(af), r.ampmInk())
 	}
 	// The whole time opens the calendar, as the date does under the classic face.
 	r.setDateAt(image.Rect(at.Min.X, at.Min.Y, at.Max.X+aw, at.Max.Y).Inset(-r.s(8)))
@@ -330,7 +339,8 @@ func (r *renderer) glowGround(s scene) {
 	r.glowDrawn(s.now) // for the GPU to move them on (glow_gpu.go)
 }
 
-// styleNameTag is the name of the style a swipe turned to, in the middle of the clock for a moment.
+// styleNameTag is the name of the style a swipe turned to, in the middle of the clock for a moment;
+// the word that answers a hold on the clock is said the same way.
 func (r *renderer) styleNameTag(s scene) {
 	name := s.style.named
 	if name == "" {

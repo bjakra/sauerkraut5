@@ -30,9 +30,10 @@ var listeningObjects = map[string]bool{
 	"microphone_mixing": true, "microphone_leveling": true, "microphone_noise_reduction": true,
 	"microphone_cancel_echo": true, "microphone_echo_canceller": true, "microphone_end_of_speech": true,
 	"microphone_gain": true, "microphone_sensitivity": true, "microphone_end_of_speech_pause": true,
+	"microphone_preroll_with_sound": true,
 	// feature/detect
 	"confirm_threshold": true, "confirm_below_nearest_score": true, "confirm_wake_with_home_assistant": true, "wake_word_on_home_assistant": true,
-	"keep_wake_clips": true, "last_wake_score": true, "stop_word_sensitivity": true,
+	"keep_wake_clips": true, "send_wake_clips_to": true, "wake_clips_unsent": true, "wake_clips_send_status": true, "last_wake_score": true, "wake_word_problem": true, "stop_word_sensitivity": true, "stop_word": true,
 	"wake_clips": true, "wake_clips_by_kind": true, "wake_word_load": true, "wake_frames": true, "worst_wake_frame": true,
 	// feature/security: recording takes of a word from the setup page (feature/takes)
 	"record_takes": true,
@@ -148,10 +149,10 @@ func dropCallActions(acts []*esphome.Action) []*esphome.Action {
 }
 
 // voiceFeatures is what the device says it can do as a voice assistant: nothing, where it cannot
-// hear.
+// hear. Asked for each connection, since a reply url that could not be fetched changes it (voice.Offer).
 func voiceFeatures() esphome.VoiceFeature {
 	if !layout.HasMicrophone() {
 		return 0
 	}
-	return voice.Features
+	return voice.Offer()
 }

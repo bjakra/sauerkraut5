@@ -12,6 +12,6 @@ func tailscaleSection(http.ResponseWriter, string) {}
 
 func netbirdSection(http.ResponseWriter, string) {}
 
-func saveNetbird(*http.Request) string { return "this device has no NetBird" }
+func statusTailnet(http.ResponseWriter) {}
 
-func saveTailscale(*http.Request) string { return "this device has no Tailscale" }
+func saveTailscale(*http.Request) string { return tr("web_tailscale_none_here") }

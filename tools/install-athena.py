@@ -19,6 +19,12 @@ one folder on userdata (userdata/techo5); nothing else of Fire OS's data is touc
 and marks the Show to start its own setup when it is next powered on; the new owner's Home Assistant can then
 add it with nothing typed. It cannot be used with --name, --wifi, --wifi-passphrase-file or --key-file.
 
+--let-home-assistant-add is for a Show you install for yourself and want Home Assistant to add with nothing
+typed. Name, Wi-Fi and SSH key are written as usual, but no Home Assistant key: a key already on the unit
+is removed, and none is kept in backups/<serial>/. On its first start with a network the Show lets a Home
+Assistant add it for 30 minutes; that Home Assistant sets the key. It cannot be used with --key-file or
+--for-someone-else.
+
 The kernel's speaker amp needs Amazon's tuning for it (a TI TAS5805M register sequence). TECHO5
 doesn't ship it: Amazon's kernel on the unit's own `boot` partition carries it. The installer reads it
 out of the backup it makes, checks it against the known tunings by sha256, and puts it into a slot
@@ -88,9 +94,10 @@ import time
 import zlib
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from techo5lib import (CONSOLE_TECHO5, Adb, Console, Fail, Release, ask_name, ask_wifi, check_gift, confirm,  # noqa: E402
-                       default_dir, fail, need, new_api_key, note, pick_unit, run_main, step, valid_api_key,
-                       wifi_conf, write_private)
+from techo5lib import (CONSOLE_TECHO5, LET_ADD_HELP, LET_ADD_MARKER, Adb, Console, Fail, Release,  # noqa: E402
+                       ask_name, ask_wifi, check_gift, check_let_add, check_let_add_release, confirm,
+                       default_dir, fail, let_add_done, need, new_api_key, note, pick_unit, run_main, step,
+                       valid_api_key, wifi_conf, write_private)
 
 REPO = 'HuskerMinion/techo5'
 BOARD_NAME = 'Echo Show 8 2nd gen'
@@ -124,7 +131,8 @@ USERDATA = 23
 
 # Never written, whatever a table says: the unlock (tee1, and the original lk it replaces), the real
 # bootloader and TEE it loads, the boot ROM's area, TWRP, the drivers. misc is written by nothing but the
-# boot layer's record (write_record, clear_record): its 32 bytes at byte 2048, with --boot-layer.
+# boot layer's record (write_record, clear_record): its 32 bytes at byte 2048, with --boot-layer. lk is
+# written by nothing but put_logo: TECHO5's logo into its 6105-byte logo slot, over the one known LK.
 PROTECTED = {'tee1', 'tee2', 'tee1_real', 'tee2_real', 'lk', 'lk2', 'lk_real', 'lk2_real', 'boot0', 'boot1',
              'preloader', 'recovery', 'vendor', 'kb', 'dkb', 'persist', 'misc', 'nvcfg', 'boot_para',
              'metadata', 'spmfw', 'sspm_1', 'userdata'}
@@ -134,7 +142,7 @@ NOT_SAVED = {'cache', 'userdata'}
 
 # What wpa_supplicant reads (the format boot.sh writes from Android's saved networks): the name and
 # WPA's key, both as hex, so only the key ever reaches the unit, never the passphrase.
-WIFI_CONF = 'ctrl_interface=/run/wpa\nupdate_config=0\nnetwork={\n\tssid=%s\n\tpsk=%s\n}\n'
+WIFI_CONF = 'ctrl_interface=/run/wpa\nupdate_config=0\nnetwork={\n\tssid=%s\n\tscan_ssid=1\n\tpsk=%s\n}\n'
 
 EXT4_MAGIC = b'\x53\xef'
 STORE_LABEL = b'techo5-store'
@@ -161,6 +169,10 @@ SPEAKER_CONFIG_TABLE = {0: 'A', 1: 'B'}
 PREBOOT_START = ((0x00, 0x00), (0x7f, 0x00), (0x03, 0x02), (0xfe, 0x02), (0x01, 0x11))
 PREBOOT_END = (0x02, 0x02)
 MIN_TABLE = 100
+# A table last in its run ends only where the entries stop looking like entries, and some kernels (an
+# athena that ran a LineageOS-era kernel, #535) put a few more {reg, val, 0}-shaped words after it. A
+# table is also tried with up to this many trailing entries left off; only a known hash is taken.
+MAX_TRAILING = 8
 
 # TECHO5's boot image reserves this slot for the tuning: magic, u32 N, sha256 of the data, the data,
 # zeros to the end of the slot. It ships with N = 0.
@@ -570,6 +582,23 @@ def split_run(entries, base):
     return out
 
 
+def known_table(entries, want=None):
+    """(blob, (letter, description), entries left off) for the longest form of a table that is a known
+    tuning (of table want, if given), trying up to MAX_TRAILING trailing entries left off; else None."""
+    for cut in range(0, MAX_TRAILING + 1):
+        if len(entries) - cut < MIN_TABLE:
+            break
+        blob = mainline_table(entries[:len(entries) - cut])
+        known = KNOWN_AMP_TABLES.get(hashlib.sha256(blob).hexdigest())
+        if known and (want is None or known[0] == want):
+            return blob, known, cut
+    return None
+
+
+def left_off(cut):
+    return ' (%d trailing entries after the table left off)' % cut if cut else ''
+
+
 def mainline_table(entries):
     """A main table as mainline's tas5805m loads it: reg,val byte pairs, the 0xfe delays left out."""
     return bytes(b for reg, val in entries if reg != 0xfe for b in (reg, val))
@@ -592,12 +621,11 @@ def stock_amp_tuning(boot_data, live_compatible=None, what="Fire OS's boot image
     want = SPEAKER_CONFIG_TABLE[cfg]
     found = []
     for _, entries in amp_tables(raw):
-        blob = mainline_table(entries)
-        h = hashlib.sha256(blob).hexdigest()
-        found.append(h)
-        known = KNOWN_AMP_TABLES.get(h)
-        if known and known[0] == want:
-            return blob, want, known[1], cfg, source
+        found.append(hashlib.sha256(mainline_table(entries)).hexdigest())
+        match = known_table(entries, want)
+        if match:
+            blob, known, cut = match
+            return blob, want, known[1] + left_off(cut), cfg, source
     fail('this unit uses amp table %s (speaker-config %d, from %s), and its Fire OS kernel holds no table\n'
          '   this installer knows (found: %s). That Fire OS version is not known yet, so TECHO5\'s kernel\n'
          '   cannot be given its speaker tuning. Use --kernel amazon, or see "A Fire OS version the installer\n'
@@ -619,10 +647,12 @@ def show_amp_tables(path):
     for off, entries in amp_tables(raw):
         blob = mainline_table(entries)
         h = hashlib.sha256(blob).hexdigest()
-        known = KNOWN_AMP_TABLES.get(h)
+        match = known_table(entries)
         print('table at 0x%x: %d entries, %d delays, %d bytes for mainline, sha256 %s %s'
               % (off, len(entries), sum(1 for r, _ in entries if r == 0xfe), len(blob), h,
-                 '(%s)' % known[1] if known else '(not known)'))
+                 '(%s%s)' % (match[1][1], left_off(match[2])) if match else '(not known)'))
+        if match and match[2]:
+            print('   left off: %s' % ' '.join('%02x=%02x' % e for e in entries[len(entries) - match[2]:]))
 
 
 # ------------------------------------------------------------------------------------------ the unit
@@ -960,6 +990,97 @@ def write_partition(adb, parts, n, image, want):
     fail('the %s partition did not read back as written, twice. Do not restart the unit from here.\n'
          '   The image is still in TWRP\'s /tmp; try again with this installer, or put Fire OS back\n'
          '   (see the way back in docs/install-athena.md).' % name)
+
+
+# ------------------------------------------------------------------------------------------ the boot logo
+#
+# What athena's bootloader paints at power-on is compiled into LK itself (lk, p18): the "amazon" wordmark
+# is a 6105-byte zlib bundle at file offset 0x85CBC (docs/hardware.md, "Boot logo"). TECHO5's wordmark
+# goes into that slot in place, the same slot and the same way as on the Show 5 and Show 8 1st gen
+# (tools/linux/patch-lk-logo.py --base 0x56000000 --bundle 0x85CBC --in-place --key 24 --colors 16;
+# done on both of our units on 2026-10-15). tools/boot-logo/athena-wordmark.bin is that slot. LK is the
+# one partition here whose loss cannot be undone from fastboot (fastboot lives in it), so the slot is
+# only ever written over the exact LK it was made for, checked whole before and after.
+LK = 18
+LK_SIZE = 1 << 20
+LK_LOGO_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'boot-logo', 'athena-wordmark.bin')
+LK_LOGO_SHA = '75673b918796eed183860bc275479e5efc82690fc69904c3644c3e4b649ac6b6'
+LK_LOGO_AT = 0x85CBC
+LK_LOGO_SIZE = 6105
+LK_STOCK = '293bdb34869cf331d82dc474d0816bd4fed86535cf4b061fe69fdfc55c97bdba'
+LK_TECHO5 = '61b7a6c738ef498def6ddf62fee0f01bfac996ec80aa1e1ef552cac549ef7a63'
+LK_DD_OK = 'T5-LK-DD-OK'
+
+
+def lk_backup(folder):
+    """The saved copy of lk in the backup, by either name TWRP gives it."""
+    for name in LAYOUT[LK]:
+        path = os.path.join(folder, 'p%d-%s.img' % (LK, name))
+        if os.path.exists(path):
+            return path
+    return None
+
+
+def lk_on_flash(adb):
+    """lk's sha256, read from the flash rather than the page cache."""
+    return first_word(adb.sh('sync; echo 3 > /proc/sys/vm/drop_caches; sha256sum %s' % dev(LK)))
+
+
+def put_logo(adb, folder):
+    """TECHO5's wordmark into LK's logo slot. What it did, as a line for the log; a unit it does not fit
+    keeps Amazon's logo. A read back that is wrong puts the saved lk back at once, before anything
+    restarts the unit."""
+    d = dev(LK)
+    # TWRP points some of the unlock's by-name links at /dev/null; lk must be the real block device.
+    if adb.sh('[ -b %s ] && [ ! -L %s ] && echo yes' % (d, d)) != 'yes':
+        return "kept Amazon's boot logo: %s is not a block device here" % d
+    now = lk_on_flash(adb)
+    if now == LK_TECHO5:
+        return 'the TECHO5 boot logo is already there'
+    if now != LK_STOCK:
+        return "kept Amazon's boot logo: this unit's bootloader (lk) is not the one the logo was made for"
+    backup = lk_backup(folder)
+    if not backup:
+        return "kept Amazon's boot logo: lk (p%d) is not among the partitions saved" % LK
+    with open(backup, 'rb') as f:
+        saved = f.read()
+    with open(LK_LOGO_FILE, 'rb') as f:
+        logo = f.read()
+    if hashlib.sha256(saved).hexdigest() != LK_STOCK or len(saved) != LK_SIZE:
+        return "kept Amazon's boot logo: the saved lk in %s is not the unit's" % backup
+    if len(logo) != LK_LOGO_SIZE or hashlib.sha256(logo).hexdigest() != LK_LOGO_SHA:
+        return "kept Amazon's boot logo: %s is not the one this installer knows" % LK_LOGO_FILE
+    if hashlib.sha256(saved[:LK_LOGO_AT] + logo + saved[LK_LOGO_AT + LK_LOGO_SIZE:]).hexdigest() != LK_TECHO5:
+        return "kept Amazon's boot logo: the patched bootloader would not be the one that has been run"
+
+    remote_logo = '/tmp/techo5-lk-logo.bin'
+    adb.push(LK_LOGO_FILE, remote_logo)
+    if first_word(adb.sh('sha256sum %s' % remote_logo)) != LK_LOGO_SHA:
+        adb.sh('rm -f %s' % remote_logo)
+        return "kept Amazon's boot logo: the logo changed on its way to the unit"
+    # No conv=notrunc: TWRP's busybox dd is built without conv= and writes nothing when given one (as for
+    # the A/B record below), and a block device is never truncated anyway.
+    out = adb.sh('dd if=%s of=%s bs=1 seek=%d count=%d && echo %s; sync; rm -f %s'
+                 % (remote_logo, d, LK_LOGO_AT, LK_LOGO_SIZE, LK_DD_OK, remote_logo))
+    after = lk_on_flash(adb)
+    if after == LK_TECHO5:
+        return 'the TECHO5 boot logo written into lk (p%d) and read back from the flash' % LK
+    if after == LK_STOCK and LK_DD_OK not in out:
+        return "kept Amazon's boot logo: writing the logo failed (%s), and lk is unchanged" % (out.strip()[-200:] or 'no answer')
+
+    # Wrong on the flash: the verified backup goes back whole.
+    remote_lk = '/tmp/techo5-lk.img'
+    adb.push(backup, remote_lk)
+    if first_word(adb.sh('sha256sum %s' % remote_lk)) == LK_STOCK:
+        adb.sh('dd if=%s of=%s bs=4096 && sync' % (remote_lk, d))
+        if lk_on_flash(adb) == LK_STOCK:
+            adb.sh('rm -f %s' % remote_lk)
+            return "kept Amazon's boot logo: writing the logo did not read back right, so the saved lk was put back"
+    fail('lk (%s) did not read back right after the boot logo, nor after putting the saved copy back.\n'
+         '   Do not restart the unit: LK is its bootloader. Write the saved copy again:\n'
+         '     adb push %s %s\n'
+         '     adb shell "dd if=%s of=%s bs=4096; sync"\n'
+         '   and check that adb shell sha256sum %s gives %s' % (d, backup, remote_lk, remote_lk, d, d, LK_STOCK))
 
 
 # ------------------------------------------------------------------------------------------ the boot layer
@@ -1465,6 +1586,11 @@ def boot_layer_install(a, adb, parts, backup, current_boot):
             time.sleep(5)
         if re.search(r'ab=[ab]- daemon=\d', seen):
             note('the boot layer started slot %s, and TECHO5 runs' % re.search(r'ab=([ab])-', seen).group(1))
+        elif console.blocked:
+            # Said by name when the console was there all along but could not be opened (#729): the
+            # usual reason this watch sees nothing, and one the person can fix.
+            note('the USB serial console did not show a slot started by the boot layer within 5 minutes:\n   %s\n'
+                 "   The Show's screen says what it is doing." % console.waiting_hint())
         else:
             note('the USB serial console did not show a slot started by the boot layer within 5 minutes. That may\n'
                  "   only be this computer not seeing the console: the Show's screen says what it is doing.")
@@ -1556,7 +1682,7 @@ def merge_wifi(existing, ssid_hex, psk_hex):
         kept.extend(block)
     while kept and not kept[-1].strip():
         kept.pop()
-    return '\n'.join(kept) + '\n' + 'network={\n\tssid=%s\n\tpsk=%s\n}\n' % (ssid_hex, psk_hex)
+    return '\n'.join(kept) + '\n' + 'network={\n\tssid=%s\n\tscan_ssid=1\n\tpsk=%s\n}\n' % (ssid_hex, psk_hex)
 
 
 def wifi_ssid_hex(block):
@@ -1617,6 +1743,7 @@ def main(argv=None):
     ap.add_argument('--wifi-passphrase-file', help='a file holding the --wifi passphrase, for running from a script')
     ap.add_argument('--for-someone-else', action='store_true',
                     help='a gift install: no Wi-Fi, name or key is asked for or written; the Show starts its own setup when next powered on')
+    ap.add_argument('--let-home-assistant-add', action='store_true', help=LET_ADD_HELP)
     ap.add_argument('--dry-run', action='store_true', help='check the unit and the images; write nothing')
     ap.add_argument('--force', action='store_true', help='do not ask before writing')
     ap.add_argument('--replace-uboot', action='store_true',
@@ -1628,6 +1755,8 @@ def main(argv=None):
                     help='the way back from --boot-layer: the kernel saved then back in boot, the record cleared')
     ap.add_argument('--uboot',
                     help='with --boot-layer and --boot: a U-Boot you built (tools/linux/athena/uboot/build.sh)')
+    ap.add_argument('--amazon-logo', action='store_true',
+                    help="keep Amazon's boot logo; by default the bootloader's logo becomes TECHO5's")
     ap.add_argument('--no-watch', action='store_true', help='restart the unit and stop; do not watch the first boot')
     ap.add_argument('--show-amp-tables', metavar='BOOT_IMG',
                     help="print the amp tunings in a Fire OS boot image and their sha256; needs no unit")
@@ -1637,7 +1766,9 @@ def main(argv=None):
     a = ap.parse_args(argv)
     check_gift(a, **{'--name': a.name, '--wifi': a.wifi, '--wifi-passphrase-file': a.wifi_passphrase_file,
                      '--key-file': a.key_file, '--ssh-key': a.ssh_key})
+    check_let_add(a, **{'--key-file': a.key_file, '--for-someone-else': a.for_someone_else})
     gift = a.for_someone_else
+    let_add = a.let_home_assistant_add
     global MMC
     mainline = a.kernel == 'mainline'
 
@@ -1785,12 +1916,14 @@ def main(argv=None):
         src = os.path.abspath(a.image)
         boot_src = os.path.abspath(a.boot) if a.boot else None
         version = 'your images'
+        check_let_add_release(a, None)
         note('store image: your own, %s' % src)
         if boot_src:
             note('boot image: your own, %s' % boot_src)
     else:
         rel = Release(REPO, a.release, a.work)
         version = rel.version
+        check_let_add_release(a, rel.version)
         src = rel.asset(image_name(rel.version))
         note('store image %s checked against the signed manifest' % os.path.basename(src))
         boot_src = None
@@ -1841,6 +1974,11 @@ def main(argv=None):
         note('tuning in the boot image\'s slot, header id recomputed: sha256 %s' % boot_want)
 
     if a.dry_run:
+        if not a.amazon_logo:
+            lk_now = lk_on_flash(adb)
+            note('boot logo: %s' % ('TECHO5\'s already' if lk_now == LK_TECHO5 else
+                                    'would become TECHO5\'s' if lk_now == LK_STOCK else
+                                    'Amazon\'s stays (an lk this installer does not know)'))
         print('\nDry run: the unit and the images check out; nothing was written to the unit.')
         return
 
@@ -1853,6 +1991,9 @@ def main(argv=None):
     else:
         lines += ['boot, vendor, recovery (TWRP) and the unlock are not touched; userdata only gains settings in its']
     lines += ['techo5 folder. The backup is in %s.' % folder]
+    if not a.amazon_logo:
+        lines += ["The bootloader's Amazon logo becomes TECHO5's (only its logo slot in lk, checked before and",
+                  'after; --amazon-logo keeps it).']
     confirm(a.force, lines)
     for n in targets:
         mounted = mounts_of(adb, dev(n))
@@ -1877,7 +2018,9 @@ def main(argv=None):
     # ------------------------------------------------------------------------------------ 6. settings
     step('settings')
     psk = None
-    if not gift:
+    if let_add:
+        note('Home Assistant key: none; Home Assistant sets one when it adds the Show')
+    elif not gift:
         os.makedirs(os.path.dirname(key_file) or '.', exist_ok=True)
         local_psk = None
         if os.path.exists(key_file):
@@ -1915,6 +2058,14 @@ def main(argv=None):
         put_file(adb, a.work, 'ctrl_interface=/run/wpa\nupdate_config=0\n', linux_dir + '/wpa_supplicant.conf', '600', ready)
         put_file(adb, a.work, '', linux_dir + '/.wifi-imported', '600', ready)
         done = ['first-run marker', 'name, key and Wi-Fi cleared']
+    elif let_add:
+        # No key, and the marker echod turns into a window for a Home Assistant to add the Show on its
+        # first start with a network (api/adopt_first.go). A key from an earlier install would make it
+        # ignore the marker, so that goes.
+        put_file(adb, a.work, a.name + '\n', state_dir + '/name', '644', ready)
+        adb.sh('rm -f %s' % quote(state_dir + '/psk'))
+        put_file(adb, a.work, '', state_dir + '/' + LET_ADD_MARKER, '644', ready)
+        done = ['name', 'marker to let Home Assistant add it']
     else:
         put_file(adb, a.work, a.name + '\n', state_dir + '/name', '644', ready)
         put_file(adb, a.work, psk + '\n', state_dir + '/psk', '600', ready)
@@ -1935,6 +2086,8 @@ def main(argv=None):
     else:
         adb.sh('sync')
     note('%s written to userdata/techo5' % ', '.join(done))
+    if not a.amazon_logo:
+        note('boot logo: %s' % put_logo(adb, folder))
 
     # ------------------------------------------------------------------------------------ 7. boot
     step('first boot')
@@ -1973,6 +2126,9 @@ def main(argv=None):
         print('\nDone. TECHO5 is on slot a; the slot commits itself after five healthy minutes.')
         print("\nThe Show's screen is now showing its own setup. It can be unplugged and given away as it is.")
         print("Its owner's Home Assistant can add it with nothing typed.")
+    elif let_add:
+        print("\nDone. '%s' runs TECHO5 from slot a; the slot commits itself after five healthy minutes." % a.name)
+        print(let_add_done(a.name))
     else:
         print("\nDone. '%s' runs TECHO5 from slot a; the slot commits itself after five healthy minutes." % a.name)
         print('Home Assistant finds it as an ESPHome device. When it asks for the encryption key, paste:\n\n    %s\n\n'

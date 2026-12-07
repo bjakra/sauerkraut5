@@ -45,11 +45,14 @@ const (
 	modeRadio
 	modeCameras
 	modeContacts
+	// modeMusicVolume is the ring as a jog wheel for Now Playing's volume, from the speaker on its face
+	// (volume_spot.go): the followed player's when the face follows one that takes a volume.
+	modeMusicVolume
 )
 
 // jogging is whether the mode turns the ring into a jog wheel.
 func (m menuMode) jogging() bool {
-	return m == modeVolume
+	return m == modeVolume || m == modeMusicVolume
 }
 
 type itemID string
@@ -102,11 +105,13 @@ func itemsFor(m menuMode) []menuItem {
 	case modeMain:
 		if len(home.Get().CalendarSources()) == 0 {
 			// No calendar chosen: no calendar on the dial.
-			return slices.DeleteFunc(slices.Clone(mainItems), func(m menuItem) bool { return m.id == itemCalendar })
+			return withAddons(slices.DeleteFunc(slices.Clone(mainItems), func(m menuItem) bool { return m.id == itemCalendar }))
 		}
-		return mainItems
+		return withAddons(mainItems)
 	case modeCameras:
 		return cameraItems(home.Get().Cameras())
+	case modeAddons:
+		return addonItems()
 	}
 	return nil
 }
@@ -222,6 +227,9 @@ func wrapAngle(a float64) float64 {
 func nearestRest(rot float64, i, n int) float64 { return rot + wrapAngle(restFor(i, n)-rot) }
 
 func itemName(s roundScene, id itemID) string {
+	if name, ok := addonItemName(id); ok {
+		return name
+	}
 	if i := cameraOf(id); i >= 0 {
 		if i < len(s.cameras) {
 			return s.cameras[i].Name
@@ -266,6 +274,9 @@ func itemName(s roundScene, id itemID) string {
 }
 
 func itemHint(s roundScene, id itemID) string {
+	if hint, ok := addonItemHint(id); ok {
+		return hint
+	}
 	if i := cameraOf(id); i >= 0 {
 		if i < len(s.cameras) && s.cameras[i].Entity == s.camera.Entity {
 			return tr("drawer_camera_showing_now")
@@ -380,17 +391,32 @@ func (r *roundRenderer) dial(s roundScene) {
 	r.dim(244)
 	r.ringAt(center, center, dialR-1, dialR+1, 0, 2*math.Pi, color.RGBA{62, 68, 78, 255})
 
+	// The item a tap at the finger does (dialHitAt): the one under it, or with the finger in the middle
+	// the one at the top. Between the middle and the ring a tap only puts the menu away.
+	pressed := -1
+	if r.press.on {
+		item, middle := dialHitAt(r.press.at.X, r.press.at.Y, s.menuRot, n)
+		switch {
+		case middle:
+			pressed = s.menuSel
+		case item >= 0:
+			pressed = item
+		}
+	}
 	for i, it := range items {
 		if i == s.menuSel {
 			continue
 		}
 		x, y := itemPos(i, n, s.menuRot)
+		if i == pressed {
+			r.discAt(x, y, dialHit-8, r.pressTinted(true, colIconGround, colIcon))
+		}
 		r.icon(it.id, s, x, y, 18, 2.6, colIcon)
 	}
 	if s.menuSel >= 0 && s.menuSel < n {
 		it := items[s.menuSel]
 		x, y := itemPos(s.menuSel, n, s.menuRot)
-		r.discAt(x, y, chosenRing, colIconGround)
+		r.discAt(x, y, chosenRing, r.pressTinted(pressed == s.menuSel, colIconGround, it.color))
 		r.ringAt(x, y, chosenRing-3.5, chosenRing, 0, 2*math.Pi, it.color)
 		accent := it.color
 		accent.A = 150
@@ -401,6 +427,8 @@ func (r *roundRenderer) dial(s roundScene) {
 		switch s.menuMode {
 		case modeCameras:
 			header = upper(tr("cameras"))
+		case modeAddons:
+			header = upper(tr("drawer_addons"))
 		}
 		r.ringLine(r.label, header, 206, colDim)
 		r.ringName(itemName(s, it.id), 252)
@@ -495,6 +523,15 @@ func (r *roundRenderer) jog(s roundScene) {
 		if s.maxVolume > 0 {
 			frac = float64(s.volume) / float64(s.maxVolume)
 		}
+	case modeMusicVolume:
+		title, value, hint = upper(tr("volume")), fmt.Sprintf("%d", s.volume), tr("drawer_turn_the_ring_tap_when_done")
+		if s.volTarget.followed {
+			// Another room's player: its name, and its level as Home Assistant has it, a percentage.
+			title, value = upper(clip(r.label, r, s.volTarget.name, 300)), fmt.Sprintf("%d%%", s.volume)
+		}
+		if s.maxVolume > 0 {
+			frac = float64(s.volume) / float64(s.maxVolume)
+		}
 	}
 	frac = math.Min(math.Max(frac, 0), 1)
 	// The value round the ring, from the bottom-left to the bottom-right, with a knob at its end.
@@ -512,6 +549,9 @@ func (r *roundRenderer) jog(s roundScene) {
 
 // icon draws one item's line icon, centered at x, y, u half its size, w the stroke width.
 func (r *roundRenderer) icon(id itemID, s roundScene, x, y, u, w float64, c color.RGBA) {
+	if r.addonIcon(id, x, y, u, w, c) {
+		return
+	}
 	if i := cameraOf(id); i >= 0 {
 		// A camera is its initials, so the ring says which is where before one is chosen.
 		name := ""

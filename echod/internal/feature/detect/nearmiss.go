@@ -7,7 +7,6 @@ import (
 
 	"github.com/HuskerMinion/techo5/echod/internal/config"
 	"github.com/HuskerMinion/techo5/echod/internal/feature/ring"
-	"github.com/HuskerMinion/techo5/echod/internal/feature/voice"
 	"github.com/HuskerMinion/techo5/echod/internal/hardware/speaker"
 	"github.com/HuskerMinion/techo5/echod/internal/lib/safe"
 )
@@ -37,6 +36,10 @@ const (
 	// times the hush, so at most a third of a ringing alarm can be quiet however hard a noisy room
 	// tries.
 	ringHushQuiet = 3 * ring.HushFor
+
+	// replyHushSteps is how far a reply goes down on a near miss, of the 30 volume steps: enough for
+	// the echo at the microphones to fall well under the word, still loud enough to follow.
+	replyHushSteps = 10
 )
 
 // ducker holds a playing track down for a while after a near miss.
@@ -54,19 +57,26 @@ type ducker struct {
 	// which expires it by itself, so there is no deadline to track here — only a floor on how often.
 	ringAgain time.Time
 
+	// replyUntil is when a reply hushed for a near miss comes back up, replyAgain when another near
+	// miss may hush one again, and replyStop the timer that brings it back.
+	replyUntil, replyAgain time.Time
+	replyStop              interface{ Reset(time.Duration) bool }
+
 	// stop ends the current duck early enough to be extended, kept so a second near miss inside a duck
 	// pushes the end out rather than leaving two timers racing to undo it.
 	stop interface{ Reset(time.Duration) bool }
 
-	// enabled, playing, busy, duck, ringing and hush are the world; now and after are the clock.
+	// enabled, playing, duck, ringing and hush are the world; now and after are the clock.
 	enabled func() bool
 	playing func() bool
-	busy    func() bool
 	duck    func(bool)
 	ringing func() bool
 	hush    func()
-	now     func() time.Time
-	after   func(time.Duration, func()) interface{ Reset(time.Duration) bool }
+
+	replying  func() bool
+	hushReply func(on bool)
+	now       func() time.Time
+	after     func(time.Duration, func()) interface{ Reset(time.Duration) bool }
 }
 
 // newDucker wires a ducker to the device.
@@ -74,12 +84,19 @@ func newDucker() *ducker {
 	return &ducker{
 		enabled: func() bool { return config.Get().Media.DuckOnNearMiss },
 		// The arbiter, rather than the player: the question is whether anything of ours is audible.
-		playing: func() bool { return speaker.Sound().Backgrounds().Playing() != nil },
-		busy:    func() bool { return voice.Get().Busy() },
-		duck:    func(on bool) { speaker.Sound().Backgrounds().Duck("near miss", on) },
-		ringing: ring.IsSounding,
-		hush:    ring.Hush,
-		now:     time.Now,
+		playing:  func() bool { return speaker.Sound().Backgrounds().Playing() != nil },
+		duck:     func(on bool) { speaker.Sound().Backgrounds().Duck("near miss", on) },
+		ringing:  ring.IsSounding,
+		hush:     ring.Hush,
+		replying: func() bool { return speaker.Get().VoiceSounding() },
+		hushReply: func(on bool) {
+			if on {
+				speaker.Get().HushVoice(replyHushSteps)
+			} else {
+				speaker.Get().HushVoice(0)
+			}
+		},
+		now: time.Now,
 		after: func(d time.Duration, f func()) interface{ Reset(time.Duration) bool } {
 			return time.AfterFunc(d, f)
 		},
@@ -94,6 +111,11 @@ func (d *ducker) heard(slot int, peak float64) {
 	// getting out of the way, where this is about an alarm being stoppable at all.
 	if (slot == StopSlot || isWakeSlot(slot)) && d.ringing() {
 		d.hushRing(slot, peak)
+	}
+	// A reply is the same: "stop" or "Alexa, stop" said over the device's own voice, and a long answer
+	// from a language model is the thing most worth stopping (#901).
+	if (slot == StopSlot || isWakeSlot(slot)) && d.replying() {
+		d.quietReply(slot, peak)
 	}
 	// The command words are listened for only while music plays, and their near misses are mostly the
 	// music: ducking for them would hold the music down for nobody.
@@ -132,6 +154,68 @@ func (d *ducker) heard(slot int, peak float64) {
 	d.duck(true)
 }
 
+// faint is called on a near miss under NearMiss that its slot's floor let through. Only the stop word
+// over a ring acts on one, with the hush (ringStopFloor, #852): music is never ducked for less than
+// NearMiss, and a wake word's floor is NearMiss itself.
+func (d *ducker) faint(slot int, peak float64) {
+	if slot == StopSlot && peak >= ringStopFloor && d.ringing() {
+		d.hushRing(slot, peak)
+	}
+	if slot == StopSlot && peak >= ringStopFloor && d.replying() {
+		d.quietReply(slot, peak)
+	}
+}
+
+// quietReply turns the reply playing now down for nearMissDuck, so the stop said again lands over a
+// quieter device, no sooner than nearMissQuiet after the last one came back up. A near miss while it is
+// down holds it down. A reply turned down for nothing is a few seconds of a quieter answer; one that
+// is not is an answer that runs on however loudly "stop" is said.
+func (d *ducker) quietReply(slot int, peak float64) {
+	now := d.now()
+
+	d.mu.Lock()
+	switch {
+	case now.Before(d.replyUntil):
+		d.replyUntil = now.Add(nearMissDuck)
+		if d.replyStop != nil {
+			d.replyStop.Reset(nearMissDuck)
+		}
+		d.mu.Unlock()
+		return
+	case now.Before(d.replyAgain):
+		d.mu.Unlock()
+		return
+	}
+	d.replyUntil = now.Add(nearMissDuck)
+	d.replyStop = d.after(nearMissDuck, d.restoreReply)
+	d.mu.Unlock()
+
+	slog.Info("near miss over a reply, turning it down so the next try is heard",
+		"slot", slot+1, "peak", peak, "steps", replyHushSteps, "for", nearMissDuck)
+	d.hushReply(true)
+}
+
+// restoreReply brings the reply back up, always: the turn's end does not, and a reply that ended
+// while it was down leaves the next one to play at its own level.
+//
+// Always, that is, once the hush has run out. A timer that fired while quietReply held the lock waits for
+// it here, and quietReply may meanwhile have pushed the end out or started a new hush (Reset on a timer
+// that fired runs it again later): this stale call must not undo that, so it does nothing while
+// replyUntil is still ahead, and nothing for a hush already undone.
+func (d *ducker) restoreReply() {
+	d.mu.Lock()
+	if d.replyUntil.IsZero() || d.now().Before(d.replyUntil) {
+		d.mu.Unlock()
+		return
+	}
+	d.replyUntil = time.Time{}
+	d.replyAgain = d.now().Add(nearMissQuiet)
+	d.replyStop = nil
+	d.mu.Unlock()
+
+	d.hushReply(false)
+}
+
 // isWakeSlot is whether slot is one of Home Assistant's wake words: the stop, hang-up and command
 // words all sit at StopSlot and above.
 func isWakeSlot(slot int) bool { return slot >= 0 && slot < StopSlot }
@@ -154,19 +238,25 @@ func (d *ducker) hushRing(slot int, peak float64) {
 	d.hush()
 }
 
-// restore puts the level back, unless a turn is holding it down: a near miss that becomes a real
-// detection ducks for the turn, and that duck outlives this one.
+// restore lets go of this duck, always. A near miss that becomes a real detection has the turn duck
+// the music under a name of its own ("turn"), and the arbiter keeps the deepest ask, so the music stays
+// down for the turn and comes back when the turn lets go. Keeping this one held while a turn ran left it
+// held for good: nothing else lets go of "near miss", and the music stayed down after the turn.
+//
+// A timer that fired while heard held the lock (pushing the end out, or starting a new duck) is stale by
+// the time it gets here, as restoreReply's is: it does nothing while until is still ahead, or once the
+// duck is already let go of.
 func (d *ducker) restore() {
 	d.mu.Lock()
+	if d.until.IsZero() || d.now().Before(d.until) {
+		d.mu.Unlock()
+		return
+	}
 	d.until = time.Time{}
 	d.again = d.now().Add(nearMissQuiet)
 	d.stop = nil
 	d.mu.Unlock()
 
-	if d.busy() {
-		slog.Debug("near miss duck expired during a turn, leaving the level to the turn")
-		return
-	}
 	d.duck(false)
 }
 
@@ -175,4 +265,5 @@ func (d *ducker) watch(e *Engine) {
 	e.OnNearMiss = func(slot int, peak float64) {
 		safe.Go("near miss duck", func() { d.heard(slot, peak) })
 	}
+	e.OnFaintMiss = func(slot int, peak float64) { d.faint(slot, peak) }
 }

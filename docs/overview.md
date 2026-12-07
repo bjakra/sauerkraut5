@@ -33,6 +33,11 @@ project started on:
 
   ![Touch map of the clock](images/touch-map.svg)
 
+- **Cast from a phone**: an Android phone sends a video, or its screen and sound, straight to the Show
+  (the TECHO5 Cast app: share from YouTube or any video app). Off until turned on (Settings, Connections);
+  paired by scanning a QR code the Show draws; the Show asks to Accept a phone before it casts; encrypted
+  (Noise) on port 8940 with no server in between. See [cast.md](cast.md).
+
 - **Timers and alarms**: voice timers from Home Assistant count down under the clock; alarms are set
   on the settings screen (Alarms) or with the `alarm_set` action, or followed from Home Assistant `input_datetime`
   helpers (`alarms_follow`), and ring from the device's own clock even when Home Assistant is down.
@@ -42,7 +47,7 @@ project started on:
   Home Assistant can see one ringing: `binary_sensor.sounding` is on while any ring is active (including one a button silenced and not yet answered), `alarm_sounding` and `timer_sounding` say which kind, and the `sounding_what` text sensor names them (`alarm "Wake up", timer "Pasta"`). They are on every device.
 - **Echo Wall Clock**: the original wall clock's LED ring shows this device's running timers, the
   soonest as a filled run from twelve and every other one as a bright segment at its minute; a
-  timer that ends pulses the ring. Off until paired from the setup page's Connections tab or Home
+  timer that ends pulses the ring. Off until paired from the setup page's Network tab or Home
   Assistant. The timers come from the device itself, not Home Assistant, so they keep counting
   while it is away. Tested on the Show 8 (1st gen, crown); it should work on checkers, cronos,
   crown, athena and the Dot, and not on the Panel, whose Bluetooth is Android's.
@@ -56,13 +61,32 @@ project started on:
   else; the "Radar source" setting (settings screen, or the `radar_source` select) can pick either
   always. "Show the radar" asks for it directly. On a Show, Home Assistant's `weather_show` and
   `radar_show` actions open the forecast and the rain map, for a dashboard button or an automation.
-- **Weather alerts** (U.S.): the National Weather Service's alerts in force at home put a badge on the
-  clock (a pill on the Spot) and pills over the rain map, with the alerts' storm polygons and counties
-  outlined on it; a tap opens the alert's whole text, swiped sideways to the next. On unless turned off
-  ("Weather alerts" on the settings screen, or the `weather_alerts` switch). They are a convenience,
-  not an alert device: they are checked every few minutes while the screen is drawing, make no sound,
-  and a device that is off, offline or dark at night can miss one. For warnings that must wake you,
-  keep a NOAA Weather Radio or your phone's emergency alerts.
+- **Weather alerts** (U.S. and Europe): the official alerts in force at home put a badge on the
+  clock (a pill on the Spot) and pills over the rain map; a tap opens the alert's whole text, swiped
+  sideways to the next. Home Assistant's country picks where they come from. In the U.S. they are
+  the National Weather Service's, with their storm polygons and counties outlined on the map. In a
+  country MeteoAlarm covers they are [MeteoAlarm](https://meteoalarm.org)'s, the national weather
+  services' own warnings, yellow, orange or red, in the words the service issued them in: in the
+  screen's language where the service issues that language, else in English. Home's MeteoAlarm
+  regions are found from its location: the regions it lies in, and the coastal waters off it. They
+  come from MeteoAlarm's own region file, some 30 MB, downloaded when home is first looked up and
+  again only when MeteoAlarm publishes a new one (asked once a month); only the regions near home
+  are kept on the device. The U.K., Switzerland, Sweden, Norway, Estonia, Ukraine and Israel send
+  each warning with its own outline instead, which is matched against home's location. Every 10
+  minutes while the screen is drawing, the longest MeteoAlarm's
+  [terms](https://meteoalarm.org/en/live/page/terms-and-conditions) let what is shown lag behind
+  meteoalarm.org, the feed is asked whether it changed, and read again (a few megabytes for a big
+  country) only when it did, or after an hour. With no country set in Home Assistant, MeteoAlarm is
+  still used for a home in one of its regions, but **a home in a country whose warnings come as
+  outlines (the U.K., Switzerland, Sweden, Norway, Estonia, Luxembourg, Ukraine, Andorra, Israel)
+  gets no alerts without Home Assistant's country**, since the source follows the country. On unless
+  turned off ("Weather alerts" on the settings screen, or the `weather_alerts` switch). They are a
+  convenience, not an alert device: they make no sound, and a device that is off, offline or dark at
+  night can miss one. For warnings that must wake you, keep a weather radio or your phone's
+  emergency alerts. MeteoAlarm's terms ask redistributors to say: time delays between this device
+  and the www.meteoalarm.org website are possible. For the most up-to-date awareness information as
+  published by the participating National Meteorological and Hydrological Services, please refer to
+  www.meteoalarm.org.
 - **Radio**: the drawer's Radio side lists the stations, with a choice of list at the top. Favorites are the stations wired with
   `home_radio` (Home Assistant `input_select` lists played through a script). With a Home Assistant
   token, Local stations (within 100 km of home) and Popular worldwide come from Home Assistant's
@@ -95,7 +119,7 @@ project started on:
   General, Time zone) holds over Home Assistant's until Follow Home Assistant is chosen again; the Common
   zones work even on an early image with no zone database.
 - **Clock**: set from time servers on the internet (NTP). A time server on your own network, like a
-  router's, can be set on the setup page (General, Time server) and is asked first. A device that
+  router's, can be set on the setup page (Network, Time server) and is asked first. A device that
   reaches no time server at all takes Home Assistant's time when it connects; once NTP has set the
   clock, Home Assistant's time doesn't change it. On a Dot, a new time server is asked from its next
   restart.
@@ -135,7 +159,7 @@ needs no external helper.
   is the real path: it builds a rootfs and installs it into the spare slot, on trial.
 - **See the screen from the PC**: turn on Screen web access, then `http://<device>:8181/screen.png` with `?sheet=<category>`
   (or `cameras`/`radio` for the drawer), `?list=<row>` for a row's list of choices, `?theme=<name>`, `?radio=<station>`, `?wifi=list|keyboard` to put pages up first.
-  The plain screenshot needs only the switch; the options that put those pages up change what the
+  The plain screenshot needs the key the setup page shows (`?key=`, under Privacy, Screen page); the options that put those pages up change what the
   device is doing, so they need a browser the setup page has let in — open the setup page in the same
   browser and press the button on the device first, or they answer 403.
 - **Logs**: `/data/techo5-linux/techo5.log` on the device (`echod.log` on the Dot); `dmesg` for the

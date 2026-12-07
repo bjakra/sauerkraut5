@@ -10,7 +10,7 @@ matches what you want before you set anything up.
 | Custom cards, card-mod, button-card's JavaScript | Not drawn: a placeholder tile says which card it is | All of them |
 | Taps | Instant | About a fifth of a second |
 | Scrolling | Smooth | Soft while moving, sharp when it stops |
-| Needs | Nothing else | A small server, dashcast, running next to Home Assistant |
+| Needs | The device's Home Assistant token ([below](#drawn-the-home-assistant-token)) | A small server, dashcast, running next to Home Assistant |
 | Built-in pages (Energy, History, Logbook…) | No | Yes |
 
 **Drawn is not a copy of your dashboard.** It reads the dashboard's cards and draws the kinds it
@@ -18,16 +18,91 @@ knows. For drawn mode, build a dashboard for the screen out of those cards. Don'
 like a dashboard built for a browser. If you want your dashboard exactly as you made it, use
 Streamed.
 
+## Quick start
+
+Three ways, each a few steps. If you're not sure, start with the first: it needs nothing installed.
+Every setting named here is on the device's page in Home Assistant (**Settings → Devices &
+services → Devices →** your device, **Configuration** card).
+
+**Drawn on the device** (Show and Spot)
+
+1. Connect the device to Home Assistant: on its setup page, **Network** tab, **Connect to Home
+   Assistant**, and sign in. Skip this if photos, cameras or the forecast already work on it.
+2. Make a dashboard for the screen: **Settings → Dashboards → Add dashboard → New dashboard from
+   scratch**. Put a few tile cards on it: lights, switches, covers, thermostats, fans, players.
+3. Set **Dashboard** to *Drawn on the device* and **Dashboard to show** to the dashboard you made.
+
+**Streamed**, your dashboard exactly as Home Assistant draws it, custom cards too (Show and Spot)
+
+1. Run dashcast in Docker on a computer next to Home Assistant
+   ([`dashcast/README.md`](../dashcast/README.md)). Note its address and the key you gave it.
+2. On the device's setup page, **Screen** tab, **Dashboard server**: enter `address:9555` and the key,
+   and save. It says whether it connected.
+3. Set **Dashboard** to *Streamed* and **Dashboard to show** to any dashboard.
+
+**Tessera**, pages of tiles you lay out in an editor (Show, Skylight and Panel; a preview)
+
+1. Install the [Tessera](https://github.com/MaxGramser/homeassistant_espscreen) add-on in Home
+   Assistant.
+2. Turn on **Tessera screen**. The device restarts, and a second device, "*name* tessera", appears.
+3. In the device's ESPHome integration options, turn on **Allow the device to perform Home Assistant
+   actions**.
+4. In Tessera, lay out tiles for the device and save. **Tile settings** on the tessera device says
+   *Synced*.
+5. Set **Dashboard** to *Tessera*.
+
+**Then open it:** on a Show, swipe in from the left edge of the clock; on a Spot, hold a finger on the
+screen and pick **Dashboard** from the ring menu. To make it the main screen, turn on **Dashboard when
+idle** (it shows in place of the clock), or set **Tap on the clock** to *Dashboard*. **Dashboard
+returns to the clock after** sets how long one you opened stays up.
+
+The rest of this page has the details.
+
+## Drawn: the Home Assistant token
+
+A drawn dashboard needs no server, but the device reads your dashboards from Home Assistant itself,
+so it needs access to Home Assistant. Without it the screen shows a QR code to the device's setup page
+and says how to connect it. If photos, cameras or the forecast already work on the device, this is
+done and there's nothing to do.
+
+The easy way: on the device's setup page, **Network** tab, choose **Connect to Home Assistant** and
+sign in with Home Assistant's own login. The device gets its own sign-in, listed in your Home
+Assistant profile under the device's name, where you can take it back. A Home Assistant user without
+administrator rights is fine for this.
+
+Or give it a long-lived access token, once, with the device's `home_assistant` action:
+
+1. In Home Assistant, open your profile (bottom left), then **Security**, and under **Long-lived
+   access tokens** create one. Copy it; it is shown only once.
+2. In **Developer Tools → Actions**, switch to YAML mode and run the action, with your device's node
+   name in place of `office` (start typing `home_assistant` and pick yours from the list), Home
+   Assistant's local address, and the token:
+
+   ```yaml
+   action: esphome.office_home_assistant
+   data:
+     url: "http://192.168.1.10:8123"
+     token: "paste the token here"
+   ```
+
+The device keeps both from then on. The setup page's **Screen** tab says whether the device has a
+token, and with none, shows the action with this device's own name in it. More on the address (a
+`.local` name, `https://`) is in [setup step 1](setup.md#1-give-the-device-access-to-home-assistant)
+and under [the action itself](actions.md#connect-the-device-to-home-assistant).
+
 ## Turning it on
 
 Everything is on the device's page in Home Assistant: **Settings → Devices & services → Devices →**
 your device. In the **Configuration** card (expand it if it ends in "+ N entities not shown"). The
-setup page's **Screen & Photos** tab has the same settings, except which dashboard to show:
+setup page's **Screen** tab has the same settings, except which dashboard to show:
 
 - **Dashboard**: *Off*, *Drawn on the device* or *Streamed*, and on the Show, the Skylight and the Panel app *Tessera*
   ([Tessera screens](#tessera-screens-preview)).
 - **Dashboard to show**: which dashboard, from a list of yours and their views. The list updates by
-  itself within five minutes of a dashboard being added, renamed or removed. *Automatic* is the Rooms
+  itself within about five minutes of a dashboard being added, renamed or removed, when the device
+  reconnects to Home Assistant for a moment to show it. Each view is a choice of its own, and the list
+  holds 100: past that, every dashboard still has its first view listed, and some later views are
+  left out (`dashboard_path` reaches any of them). *Automatic* is the Rooms
   dashboard when drawn, and your default dashboard when streamed. Home Assistant's built-in pages are
   at the end, marked *(streamed only)*, and after them the web pages your dashcast server lists, as
   *Web: name* ([Web pages](#web-pages)).
@@ -44,6 +119,10 @@ setup page's **Screen & Photos** tab has the same settings, except which dashboa
   state; or *Name below*, a smaller icon and the state along the top and the name under them, across
   the tile's whole width. Name below tiles are a little taller, and a long name has more room, which
   suits a large **Text size**. It works with every size of **Dashboard tiles**.
+- **Show dashboard handle** (Show only, on by default): the short bar on the dashboard's left edge that
+  says how to leave it. At night it is drawn in the night light's dim red instead of its day light. Off, it
+  is not drawn and a tap at the edge goes to the page; a swipe in from the left edge still puts the
+  dashboard away.
 - **Dashboard without its header** (streamed only): hides Home Assistant's top bar, which on a small
   screen takes a real slice of it. It works on your dashboards and on the built-in pages (Energy,
   History, Logbook and the rest), with nothing to install and no change to the dashboards themselves,
@@ -77,6 +156,9 @@ Each device has its own settings, so the kitchen and a bedroom can show differen
 
 - Hold a finger on the screen for the ring menu, and pick **Dashboard**. Pick it again (it then says
   *Clock*) to go back.
+- Or set **Tap on the clock** to *Dashboard* (on the Spot under Settings → Display, on the setup
+  page, or in Home Assistant), and a tap on the clock opens it. The red night clock still only lights
+  up when tapped.
 - On the dashboard, a finger held still and then lifted brings the ring menu up.
 
 **Drawn dashboards**
@@ -99,16 +181,61 @@ Each device has its own settings, so the kitchen and a bedroom can show differen
   - on a light that has whites or colors, for a sheet of them. The light follows your finger.
   - on a fan, for a sheet with an on/off switch, its speed (a slider, in the steps the fan takes), its
     direction (forward or reverse) when it can turn either way, and its preset modes when it has any.
-    Each control is there only when the fan has it. A fan tile whose card sets a tap of its own keeps
-    that tap on a long press.
+    Each control is there only when the fan has it. A fan tile whose card sets a tap of its own has
+    no sheet.
   - on a media player, for a sheet with its controls, its volume, the speakers it can be grouped
     with, and, with Music Assistant, your favorite playlists and radio stations. The favorites need
     the device's token to belong to a Home Assistant administrator; with any other token the sheet
     says so and shows the rest. Its **Library** button opens the whole music library (see
     [Music library](#music-library)).
+  - The sheet opens while your finger is still down. On a tile that has no sheet (a lock, a cover, a
+    switch) a long press does nothing: only a tap works the tile.
 - **Drag** up and down to scroll.
 
-**Streamed dashboards** work as the page itself does: tap, and drag to scroll.
+**Streamed dashboards** work as the page itself does: tap, and drag to scroll. On the Echo Show (and the
+Skylight and Panel builds), tapping a text field on the page (a search box, a text helper, Assist's text box) brings up the
+device's keyboard, starting from what's already in the field. Each key goes to the page as you type,
+so a card's search follows along. **Done** presses Enter and puts the keyboard away; **Cancel** puts
+it away. A password shows as stars, and in a text area Done doesn't add a new line. This needs a dashcast
+server from this release or newer; an older one shows no keyboard. The keyboard has English letters
+and symbols only, and a field in a frame from another site on the page doesn't bring it up.
+
+## Alarms
+
+On the Echo Show and the Echo Spot, a card can open the device's alarms: give it a tap action that
+navigates to `#techo5-alarms`. The settings open on Alarms & Timers, to add an alarm or open one in
+its editor; **Done** goes back to the dashboard.
+
+```yaml
+type: button
+name: Alarms
+icon: mdi:alarm
+tap_action:
+  action: navigate
+  navigation_path: "#techo5-alarms"
+```
+
+Home Assistant itself has no view of that name, so the same card does nothing in a browser.
+
+## Weather
+
+On the Echo Show and the Echo Spot, a card can open the weather page on the device it is tapped on:
+give it a tap action that navigates to `#techo5-weather` for the forecast, or `#techo5-radar` for the
+rain map, the page a question about the weather brings up. On a dashboard shared by several devices,
+each opens its own page, which the `weather_show` and `radar_show` actions can't do, as they name one
+device. On a dashboard opened from the night light, the page shows over the red night clock at the
+night light's level, and the dashboard comes back after it. A device set to no weather does nothing.
+
+```yaml
+type: button
+name: Rain map
+icon: mdi:weather-pouring
+tap_action:
+  action: navigate
+  navigation_path: "#techo5-radar"
+```
+
+Home Assistant itself has no view of these names, so the same card does nothing in a browser.
 
 ## Music library
 
@@ -149,10 +276,14 @@ grayed out, and a line at the top says so.
 - Tap an artist for its picture, its albums in a row you drag sideways, and its top tracks. Tap an
   album or a playlist for its cover, **Play** and **Shuffle**, and its tracks with their lengths.
   **Back** goes back to where you were, and **Done** closes the library.
-- A tap on a track or a radio station plays it, and **Play** and **Shuffle** play the whole album,
-  playlist or artist. Whatever plays replaces what was queued. What you tapped lights up, and then
-  the library closes: to this device's Now Playing screen when it plays here, or to the media sheet
-  of the speaker it plays on when you opened the library from one.
+- Tap a track in an album, playlist or artist's top tracks to play from that track onward, in order
+  and up to 100 tracks in all. Tap a search hit or a radio station to play that item alone. **Play**
+  and **Shuffle** play the whole album, playlist or artist. Whatever plays replaces what was
+  queued. What you tapped lights up, and the library closes. It returns to Now Playing when the
+  music plays here, or to the media sheet of the speaker you opened the library from.
+  The **Library** button on Now Playing returns to the library. While Music Assistant music plays,
+  the round **Queue** button in the footer opens the Queue tab to show what plays next. AirPlay,
+  Bluetooth and the device's own stations have no queue there, so they have no Queue button.
 - Search opens the on-screen keyboard. It finds artists, albums, playlists, tracks and radio
   stations, in the library and in your music services, each kind in a row of its own.
 - A second row of tabs has **Podcasts** and **Audiobooks**, with icon tabs for favorites, recently
@@ -169,7 +300,7 @@ grayed out, and a line at the top says so.
 **What it needs**
 
 The library is read from Music Assistant directly, with the address and token set on the setup page
-(**Sound & Voice**, under **Music Assistant**). Without them, the library says so and shows nothing
+(**Sound**, under **Music Assistant**). Without them, the library says so and shows nothing
 else. The music plays through Home Assistant, as the media sheet's favorites do.
 
 ## What drawn mode draws
@@ -184,7 +315,7 @@ else. The music plays through Home Assistant, as the media sheet's favorites do.
 | Mushroom template | A tile, with its templates rendered by Home Assistant |
 | Sensor, history graph, statistics graph, mini-graph-card, apexcharts-card | A graph of the recent history |
 | Gauge | A gauge, with its severity colors |
-| Picture entity (a camera), picture glance, picture | The picture; a camera updates every few seconds. A tap does what its `tap_action` says, such as opening a room's view. The only card of a view fills the screen, the whole picture shown, kept as sharp as the screen. A picture that won't load says so on its card and is tried again in 30 seconds, then less often; an image picked in Home Assistant's media browser (`media-source://`) is fetched through Home Assistant |
+| Picture entity (a camera), picture glance, picture | The picture; a camera updates every few seconds. A tap does what its `tap_action` says, such as opening a room's view. The only card of a view fills the screen, the whole picture shown, kept as sharp as the screen. A picture that won't load says so on its card and is tried again in 30 seconds, then less often; an image picked in Home Assistant's media browser (`media-source://`) is fetched through Home Assistant. An image follows its server's caching headers: `Cache-Control: no-store` or `no-cache` has it fetched again when the page next changes (every 2 seconds at most), `max-age` keeps it that long (up to 10 minutes), an `ETag` or `Last-Modified` is checked rather than fetched whole, and with none it is fetched every 10 minutes |
 | Picture elements | Its picture (`image` or `camera_image`) drawn whole, at its own shape; as the only card of a view it fills the screen. Each element is a tap where its `style` puts it, with `left` and `top` in % as the element's center, the way Home Assistant places it, and `width` and `height` in % when given. A `transform` replaces that centering, as in Home Assistant: `translate(x, y)`, `translateX(x)` and `translateY(y)` in % move it on their own axes, and a move in pixels counts as none. A tap does what the element's `tap_action` says; a service button runs its own `action` (or `service`) with its `data` and `target`. An icon shows its icon, in the style's `color` when it gives one; a state icon and a state label show their entity, the label's words on a see-through pill so they read on any picture; a service button shows its title. An image and a state badge are only their tap, the picture being what shows them. An element whose style makes it invisible (`opacity: 0`, a transparent `color` such as `transparent`, `#00000000` or `rgba(0, 0, 0, 0)`) is drawn as nothing and is still a tap; one with `display: none` or `visibility: hidden` is neither drawn nor a tap, as in Home Assistant. Conditional elements follow their conditions; custom elements, and ones placed in pixels or with `right` or `bottom` rather than `left` and `top`, are left out. A picture up to 4096 by 4096 is shown (a 16-bit PNG up to about 2900 by 2900); one larger, or one that won't load, says so, and its elements are still placed and tapped |
 | Any card whose `tap_action` has a `confirmation` | Shown, but a tap does nothing: there is no way to ask first on the device, so it is not done on one tap |
 | Grid, vertical and horizontal stack, layout-card | Their cards, in place. A grid of pictures with `columns` set is a gallery, up to three across, one per row in a narrow column; a grid without `columns` stays one under another here, where Home Assistant would put three across |
@@ -277,7 +408,7 @@ admin pages are refused. See
 
 Then tell the device where it is, either:
 
-- on the device's **setup page**, **Connections** tab, **Dashboard server**: the address
+- on the device's **setup page**, **Screen** tab, **Dashboard server**: the address
   (`host:9555`) and the key; or
 - with the action **`esphome.<node>_dashboard_server`**, `address` and `key`.
 
@@ -286,6 +417,11 @@ whether it works: connected, can't reach it, or it didn't take the key.
 
 The streamed page is your real dashboard, with everything on it. The device's demo mode for
 screenshots does not cover it.
+
+When the screen turns off, dashcast keeps the dashboard ready for 5 minutes, so it is back at once
+when the screen wakes; after that it loads again, Home Assistant's logo first. If your screens stay
+off for long, whoever runs dashcast can keep it ready longer with `DASHCAST_WARM_FOR`, and set how many
+are kept with `DASHCAST_WARM_COUNT` ([`dashcast/README.md`](../dashcast/README.md#settings)).
 
 ### Web pages
 
@@ -339,8 +475,8 @@ Home Assistant actions** turned on in its ESPHome integration options.
 On the page:
 
 - The top bar has the page's title, its items from Tessera, and the time.
-- Swipe left or right to go to the next page. The dots along the foot show where you are. A detail
-  page has a back arrow at the top left.
+- Tap the arrows beside the page dots along the foot, tap a dot, or swipe left or right to go to
+  another page. A detail page has a back arrow at the top left.
 - Tap a tile to do what it's for: lights, switches, fans, input booleans, automations and remotes turn on or
   off; a cover opens, closes or stops; a scene or script runs; a button is pressed; a media player
   plays or pauses (on Music Assistant's player when it is the one playing, as its play/pause key does).

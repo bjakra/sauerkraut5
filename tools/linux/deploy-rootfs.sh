@@ -41,6 +41,8 @@ DEVICE_OVERLAY=${DEVICE_OVERLAY:-}
 # goes to the kernel's partition (echod/internal/update/kernel). athena's is tools/linux/athena/kernel/build.sh's
 # boot-athena.img, its amp tuning slot empty, and goes to the boot partition with the unit's own tuning; the
 # Skylight's is tools/linux/skylight/kernel/build.sh's boot-skylight.img, and goes to recovery as it is.
+# The ThinkSmart View's is tools/linux/thinksmart/kernel/build.sh's boot-thinksmart.img, and goes with
+# the slot: the store's boot layer (tools/linux/thinksmart/lk2nd-ab) starts each slot with its own.
 # Without it the rootfs leaves the unit's kernel as it is.
 KERNEL_IMAGE=${KERNEL_IMAGE:-}
 INSTALL=; REBOOT=; ONDEVICE=; KEEP=
@@ -134,7 +136,7 @@ echo "== tailscaled: sha256 $(sha256sum "$TS" | cut -d' ' -f1)"
 # No overlay (the Show's and the Spot's builds) is no board: sed's failure must not end the script (pipefail).
 board=$( (sed -n 's/^T5_BOARD=//p' "${DEVICE_OVERLAY:-/nonexistent}/etc/techo5/device.conf" 2>/dev/null || true) | tail -1)
 case "$board" in
-athena|skylight)
+athena|skylight|thinksmart)
 	F64=$ROOT/bin/techo5-ffmpeg-arm64
 	[ -e "$F64" ] || { echo "bin/techo5-ffmpeg-arm64 is missing: build it with tools/linux/build-ffmpeg-arm64.sh (in WSL); the $board image carries it" >&2; exit 1; }
 	# An ELF64 for AArch64 (e_machine 183) with no interpreter: nothing of the 32-bit userspace can be linked.
@@ -143,10 +145,10 @@ athena|skylight)
 	echo "== ffmpeg64: sha256 $(sha256sum "$F64" | cut -d' ' -f1)"
 	;;
 esac
-# athena's GPU helper and the lean Mesa it loads (tools/gpu/build.sh and tools/linux/build-mesa.sh, both
-# armv7): with them echod draws the screen on the Mali-G72 where the kernel has panfrost, and on the cores
+# athena's and the Skylight's GPU helper and the lean Mesa it loads (tools/gpu/build.sh and
+# tools/linux/build-mesa.sh, both armv7): with them echod draws the screen on the Mali-G72 or G52 where the kernel has panfrost, and on the cores
 # where it has not (hardware/screen). Shipped when both are there; one without the other is a mistake.
-if [ "$board" = athena ]; then
+if [ "$board" = athena ] || [ "$board" = skylight ]; then
 	G=$ROOT/bin/techo5-gpu-arm M=$ROOT/bin/techo5-mesa-arm.tar.gz
 	if [ -e "$G" ] && [ -e "$M" ]; then
 		# An ELF32 for ARM (class 1, e_machine 40), like the rest of the userspace
@@ -161,6 +163,26 @@ if [ "$board" = athena ]; then
 	else
 		echo "== no GPU helper (bin/techo5-gpu-arm, bin/techo5-mesa-arm.tar.gz): the screen is drawn on the cores"
 	fi
+fi
+# The Shows and the Spot (no board: the MT8163 builds): the same helper over the Mesa with the kbase
+# backend (build-mesa.sh --kbase), for the Mali-T720 behind Arm's own kernel driver, which their vendor
+# kernel has instead of DRM. A unit without /dev/mali0 has the helper refuse, and draws on the cores.
+if [ -z "$board" ]; then
+	G=$ROOT/bin/techo5-gpu-arm M=$ROOT/bin/techo5-mesa-arm-kbase.tar.gz
+	if [ -e "$G" ] && [ -e "$M" ]; then
+		[ "$(od -An -tx1 -j4 -N1 "$G" | tr -d ' ')" = 01 ] && [ "$(od -An -tu2 -j18 -N2 "$G" | tr -d ' ')" = 40 ] \
+			|| { echo "bin/techo5-gpu-arm is not an armv7 binary: build it with tools/gpu/build.sh" >&2; exit 1; }
+		cp "$G" "$STAGE/bin/techo5-gpu"
+		cp "$M" "$STAGE/inputs/techo5-mesa.tar.gz"
+		echo "== gpu (kbase): sha256 $(sha256sum "$G" | cut -d' ' -f1), mesa $(sha256sum "$M" | cut -d' ' -f1)"
+	elif [ -e "$G" ] || [ -e "$M" ]; then
+		echo "bin/techo5-gpu-arm and bin/techo5-mesa-arm-kbase.tar.gz go together: build both (tools/gpu/build.sh, tools/linux/build-mesa.sh --kbase)" >&2
+		exit 1
+	else
+		echo "== no GPU helper (bin/techo5-gpu-arm, bin/techo5-mesa-arm-kbase.tar.gz): the screen is drawn on the cores"
+	fi
+fi
+if [ "$board" = athena ]; then
 	# The JPEG decoder (tools/jpeg/build.sh, armv7, static, libjpeg-turbo in it): photos and camera pictures
 	# decode on it, and with image/jpeg in the daemon where it is not there (lib/fastjpeg).
 	J=$ROOT/bin/techo5-jpeg-arm
@@ -186,6 +208,8 @@ cp -r "$ROOT/tools/linux/licenses/." "$STAGE/overlay/usr/share/licenses/"
 [ -e "$STAGE/bin/techo5-librespot" ] || rm -rf "$STAGE/overlay/usr/share/licenses/librespot"
 [ -e "$STAGE/bin/techo5-gpu" ] || rm -rf "$STAGE/overlay/usr/share/licenses/mesa"
 [ -e "$STAGE/bin/techo5-jpeg" ] || rm -rf "$STAGE/overlay/usr/share/licenses/libjpeg-turbo"
+# TECHO5's own NOTICE: the open-source code, fonts, models and programs the image carries and their licenses.
+mkdir -p "$STAGE/overlay/usr/share/licenses/techo5" && cp "$ROOT/NOTICE" "$STAGE/overlay/usr/share/licenses/techo5/NOTICE"
 cp "$INPUTS"/alpine-minirootfs-*-armv7.tar.gz "$STAGE/inputs/"
 [ -n "$VENDOR_TGZ" ] && cp "$VENDOR_TGZ" "$STAGE/inputs/vendor.tar.gz"
 cp "$INPUTS"/apks312/wpa_supplicant-2.9-*.apk "$INPUTS"/apks312/libssl1.1-*.apk "$INPUTS"/apks312/libcrypto1.1-*.apk "$STAGE/inputs/apks312/"
@@ -199,7 +223,9 @@ find "$STAGE/overlay" -type f -exec perl -pi -e 's/\r$//' {} +
 if [ -d "$INPUTS/models" ]; then
 	mkdir -p "$STAGE/overlay/usr/share/techo5/models"
 	cp "$INPUTS"/models/*.tflite "$INPUTS"/models/*.json "$STAGE/overlay/usr/share/techo5/models/"
+	rm -f "$STAGE/overlay/usr/share/techo5/models/terminator.tflite" "$STAGE/overlay/usr/share/techo5/models/terminator.json"
 	for m in "$INPUTS"/models/*.tflite; do
+		[ "$(basename "$m")" = terminator.tflite ] && continue
 		cmp -s "$m" "$STAGE/overlay/usr/share/techo5/models/$(basename "$m")" || { echo "model copy differs: $m" >&2; exit 1; }
 	done
 fi
@@ -208,11 +234,13 @@ fi
 if [ -n "$KERNEL_IMAGE" ]; then
 	kboard=$( (sed -n 's/^T5_BOARD=//p' "$STAGE/overlay/etc/techo5/device.conf" 2>/dev/null || true) | tail -1)
 	case "$kboard" in
-	athena|skylight) ;;
-	*) echo "KERNEL_IMAGE is for athena or the Skylight: DEVICE_OVERLAY=tools/linux/athena/overlay or tools/linux/skylight/overlay" >&2; exit 1;;
+	athena|skylight|thinksmart) ;;
+	*) echo "KERNEL_IMAGE is for athena, the Skylight or the ThinkSmart View: DEVICE_OVERLAY=tools/linux/<board>/overlay" >&2; exit 1;;
 	esac
 	PY=$(command -v python3 || command -v python) || { echo "KERNEL_IMAGE needs python to check the image" >&2; exit 1; }
-	"$PY" "$ROOT/tools/linux/$kboard/kernel/check-boot.py" "$KERNEL_IMAGE" || { echo "KERNEL_IMAGE is not a released $kboard boot image" >&2; exit 1; }
+	check=$ROOT/tools/linux/$kboard/kernel/check-boot.py how=
+	[ "$kboard" = thinksmart ] && check=$ROOT/tools/linux/thinksmart/kernel/pack.py how=check
+	"$PY" "$check" $how "$KERNEL_IMAGE" || { echo "KERNEL_IMAGE is not a released $kboard boot image" >&2; exit 1; }
 	mkdir -p "$STAGE/overlay/usr/share/techo5/kernel"
 	cp "$KERNEL_IMAGE" "$STAGE/overlay/usr/share/techo5/kernel/boot-$kboard.img"
 	cmp -s "$KERNEL_IMAGE" "$STAGE/overlay/usr/share/techo5/kernel/boot-$kboard.img" || { echo "kernel copy differs" >&2; exit 1; }

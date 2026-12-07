@@ -163,15 +163,14 @@ func TestTimedClaimExpires(t *testing.T) {
 	base := d.Claim(PriorityBase)
 	base.Paint(solid(green))
 
+	// Long enough that a loaded machine still sees the notice before it goes, and waited for both ways
+	// rather than slept on: a fixed sleep either side of 80 ms flaked under the full race run.
 	notice := d.Claim(PriorityNotice)
-	notice.PaintFor(solid(blue), 80*time.Millisecond)
-	settle()
-	if got := shown(t, d.ring); got != blue {
+	notice.PaintFor(solid(blue), 400*time.Millisecond)
+	if got := waitFor(t, d.ring, blue); got != blue {
 		t.Fatalf("the notice shows %+v, want blue", got)
 	}
-
-	time.Sleep(140 * time.Millisecond)
-	if got := shown(t, d.ring); got != green {
+	if got := waitFor(t, d.ring, green); got != green {
 		t.Errorf("after the notice expired the ring shows %+v, want the base back", got)
 	}
 }
@@ -373,5 +372,66 @@ func TestADarkAnimationStillOwnsTheRing(t *testing.T) {
 			t.Fatal("the light underneath showed through a resting heartbeat")
 		}
 		time.Sleep(FrameInterval)
+	}
+}
+
+// During quiet hours (techo5-dot#83), status animations and stills (turns, busy, mute, notices, trouble)
+// dim to a soft bedroom glow without going dark, while the user's own light entity (PriorityBase), timers/
+// sunrise wake lights (PriorityTimer), and ringing alarms (PriorityAlarm) keep full brightness.
+func TestQuietHoursDimStatusClaimsAndPreserveLightAndAlarms(t *testing.T) {
+	d := running(t)
+	var quiet atomic.Bool
+	d.quiet = quiet.Load
+
+	// PriorityBase stays at full brightness during quiet hours.
+	quiet.Store(true)
+	base := d.Claim(PriorityBase)
+	base.Paint(solid(green))
+	settle()
+	if got := shown(t, d.ring); got != green {
+		t.Fatalf("PriorityBase dimmed in quiet hours: got %+v, want %+v", got, green)
+	}
+
+	// PriorityTimer (timers & sunrise wake light) stays at full brightness.
+	timer := d.Claim(PriorityTimer)
+	timer.Paint(solid(blue))
+	settle()
+	if got := shown(t, d.ring); got != blue {
+		t.Fatalf("PriorityTimer dimmed in quiet hours: got %+v, want %+v", got, blue)
+	}
+	timer.Release()
+
+	// PriorityTurn dims visibly (> 0, <= ~15% of 255) during quiet hours and restores when quiet ends.
+	turn := d.Claim(PriorityTurn)
+	turnColor := Color{R: 200, G: 100, B: 0}
+	turn.Paint(solid(turnColor))
+	settle()
+	dimmed := shown(t, d.ring)
+	if dimmed == (Color{}) || dimmed.R == 0 || dimmed.R > 35 {
+		t.Fatalf("PriorityTurn in quiet hours showed %+v, want soft non-zero glow", dimmed)
+	}
+	quiet.Store(false)
+	time.Sleep(70 * time.Millisecond)
+	if got := shown(t, d.ring); got != turnColor {
+		t.Fatalf("PriorityTurn after quiet hours ended showed %+v, want %+v", got, turnColor)
+	}
+	quiet.Store(true)
+	time.Sleep(70 * time.Millisecond)
+	turn.Release()
+
+	// PriorityAlarm overrides at full brightness even in quiet hours.
+	alarm := d.Claim(PriorityAlarm)
+	alarm.Paint(solid(red))
+	settle()
+	if got := shown(t, d.ring); got != red {
+		t.Fatalf("PriorityAlarm dimmed in quiet hours: got %+v, want %+v", got, red)
+	}
+	alarm.Release()
+
+	// Already-minimal babymon Dimmest {10, 5, 0} is not crushed below quietMinPeak.
+	dimFrame := Solid(Color{R: 10, G: 5, B: 0})
+	gotMin := dimSegments(dimFrame)[0]
+	if gotMin != (Color{R: 10, G: 5, B: 0}) {
+		t.Fatalf("dimSegments crushed minimal indicator to %+v", gotMin)
 	}
 }

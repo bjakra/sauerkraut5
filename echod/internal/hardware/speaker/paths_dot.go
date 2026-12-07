@@ -1,4 +1,4 @@
-//go:build dot && !donut
+//go:build dot && !donut && !cannoli
 
 package speaker
 
@@ -25,16 +25,6 @@ const (
 )
 
 // The mixer sequences below come direct from the device.
-type kctl struct {
-	name  string
-	value string
-	level int32
-	blob  []byte
-	// ifPresent writes the control only on a unit that has it: a part that differs between units of
-	// the same model, rather than one that should always be there.
-	ifPresent bool
-}
-
 // One build plays through both boards' codecs, which are the same part on the same card. The Echo
 // 2nd gen (radar) differs behind it: its speaker has an amplifier of its own, gated by the codec's
 // MFP2 pin (MuteSwitch), and its filters and paths are its own (paths_radar_dot.go).
@@ -47,6 +37,10 @@ func boardPaths(radar bool, files []string) ([]kctl, map[Output][]kctl, []kctl) 
 	speaker, jack := radarEQ(files)
 	return radarInit, radarPaths(speaker, jack), radarHeadphoneOff
 }
+
+// The Echo 2nd gen's amplifier hisses for as long as it is awake after a sound (techo5-dot#93), so it
+// sleeps sooner than the other gated boards' (ampIdleAfter).
+func init() { hissingAmp = layout.Radar }
 
 // onRadar picks the Echo 2nd gen's value over the Dot's.
 func onRadar[T any](radar, dot T) T {
@@ -127,7 +121,8 @@ const gainOnPath = true
 // config.SpeakerGainMax (+6 dB, level 12), well short of where one Dot speaker variant was reported
 // far too loud (+29, EchoMuse #630).
 //
-// The echo canceller needs nothing for it. Its reference is the card's loopback (softRef is off),
+// The echo canceller needs nothing for it. Its reference is the card's loopback (the software one on the
+// Echo 2nd gen, softRef), either way
 // the digital stream ahead of this analog gain, so the reference neither grows nor clips with it;
 // the canceller is normalized to the reference and learns the louder path as it learns any other.
 // What grows is the echo at the microphones, by db at every volume step, with whatever distortion
@@ -222,8 +217,10 @@ const DRAMHold = ""
 // the restart storm the Show's had (paths_cronos.go).
 const startFull = false
 
-// softRef is off: the card's own loopback is the echo reference.
-const softRef = false
+// softRef is on for the Echo 2nd gen, whose loopback carries the room as well as the speaker
+// (mic/softref_radar.go): the speaker feeds the software reference it takes instead. The Echo Dot 2nd
+// gen keeps the card's loopback.
+var softRef = layout.Radar()
 
 // openSequence is empty: the playback device opens with the card as the kernel left it.
 var openSequence []kctl
@@ -238,8 +235,12 @@ const AmpSwitch = "Ext_Speaker_Amp_Switch"
 // whenever the speaker is not playing. The Dot has none.
 var MuteSwitch = onRadar(radarMute, "")
 
-// idleGate is none: the amplifier is AmpSwitch's to gate (idle.go).
-var idleGate *ampGate
+// idleGate is the Echo 2nd gen's amplifier mute (radarMute), held while nothing has wanted the speaker
+// for ampIdleAfter (idle.go) and let go before the next sound. Its amplifier, left unmuted, makes an
+// audible hiss in a quiet room at any volume; with MFP Gpio Mute On by hand on a unit (2026-11-14,
+// TECHO5 Dot #44) the room was quiet. Ext_Speaker_Amp_Switch is left on: the mute alone ends the hiss.
+// The Dot has no hiss reported and keeps its amplifier as AmpSwitch leaves it.
+var idleGate = onRadar(&ampGate{mute: radarMute, muted: "On", unmuted: "Off"}, nil)
 
 // mayHaveTAS5805M is whether a board of this build can carry the TAS5805M amplifier (GainAvailable):
 // the Dot plays through its TLV320AIC32x4 and an external amplifier gated by AmpSwitch.
@@ -270,8 +271,8 @@ var tuningSet = onRadar(&asp.Radar, nil)
 // as radarCurves' were with no tuning at all, rising evenly from 16 to the same top as the Dot's do.
 // Worked out from a unit's own files on three stations' worth of music (TestVolumeInFrontKeepsTheLoudness,
 // against untunedCurves). Its EQ changes filter at steps 16, 19, 22 and 25, and the gain jumps at 16
-// and 25. Full volume is 8.7 dB short of the vendor's own: the dial tops out where it did before, and
-// how much louder it should go is for listening to decide.
+// and 25. Full volume is 8.7 dB short of the vendor's own. These play only where the unit has no
+// VolumeCurves.xml in the store; with it, the steps are the unit's own (vendor_volume.go).
 var firstCurves = map[string][VolumeSteps + 1]float64{
 	"radar": {
 		-90, -57.4, -54.4, -50.4, -49.4, -47.4, -45.4, -43.4, -41.4, -40.4,
@@ -301,3 +302,7 @@ const (
 	hwTrimDB       = 0.0
 	hwBits         = Bits
 )
+
+// ownVolumeTable is whether the unit's AFE.cfg volume table is used in place of firstCurves: only
+// on the 2nd gen Shows (paths_cronos.go).
+func ownVolumeTable() bool { return false }

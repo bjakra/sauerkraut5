@@ -26,8 +26,6 @@ memory it shares with another process, with nothing uploaded or read back.
 
 Not there: BO export, CPU-cached mappings of the backend's own BOs.
 
-Co-Authored-By: Claude <noreply@anthropic.com>
-Claude-Session: https://claude.ai/code/session_01A7tdbX9rySEX8PF9LVaYr5
 ---
  src/panfrost/lib/kmod/kbase_kmod.c | 1177 ++++++++++++++++++++++++++++
  src/panfrost/lib/kmod/kbase_kmod.h |  211 +++++

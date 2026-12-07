@@ -4,6 +4,7 @@ import (
 	"math"
 	"path/filepath"
 	"strconv"
+	"strings"
 )
 
 // LuxPath is the file the light sensor's reading comes from, empty when the board has none. Two parts
@@ -35,6 +36,25 @@ func (r Reader) LuxPath() string {
 		}
 	}
 
+	// A tsl2x7x on IIO, as the Echo Dot 4th gen's TSL2572: lux, calibrated by the driver, in
+	// in_illuminance0_input (read 291.371000 on one unit, 2026-12-04). Only that driver's parts, by
+	// name: reading another driver's calibrated attributes is what crashes some (above).
+	for _, dir := range iio {
+		name, _ := text(filepath.Join(dir, "name"))
+		if !tsl2x7xName(name) {
+			continue
+		}
+		at := filepath.Join(dir, "in_illuminance0_input")
+		if _, err := number(at); err == nil {
+			return at
+		}
+	}
+
+	// The Echo Dot 5th gen's TSL2540, raw counts the daemon turns into lux itself (lux_tsl2540.go).
+	if at := r.tsl2540Path(); at != "" {
+		return at
+	}
+
 	vendor, _ := filepath.Glob(r.path("sys/bus/i2c/devices/*/als_lux"))
 	for _, at := range vendor {
 		if _, err := number(at); err == nil {
@@ -52,6 +72,10 @@ func (r Reader) LuxPath() string {
 func (r Reader) Lux(path string) Reading {
 	if path == "" {
 		return Reading{}
+	}
+
+	if filepath.Base(path) == "in_intensity0_raw" {
+		return r.tsl2540Lux(path)
 	}
 
 	lux, err := number(path)
@@ -73,4 +97,16 @@ func (r Reader) Lux(path string) Reading {
 		return Reading{}
 	}
 	return known(lux)
+}
+
+// tsl2x7xName is whether an IIO device's name is one of the tsl2x7x driver's parts (tsl2571, tsl2671,
+// tmd2671, tsl2771, tmd2771, tsl2572, tsl2672, tmd2672, tsl2772, tmd2772), which report lux in
+// in_illuminance0_input.
+func tsl2x7xName(name string) bool {
+	switch strings.TrimSpace(name) {
+	case "tsl2571", "tsl2671", "tmd2671", "tsl2771", "tmd2771",
+		"tsl2572", "tsl2672", "tmd2672", "tsl2772", "tmd2772":
+		return true
+	}
+	return false
 }

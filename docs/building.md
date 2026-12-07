@@ -83,9 +83,33 @@ have no SFTP server, which `scp` uses by default since OpenSSH 9, so `-O` asks f
 
 ```
 DEVICE=192.168.x.y   # the device's IP address
-scp -O bin/echod-arm root@$DEVICE:/tmp/echod-test
-ssh root@$DEVICE 'mount --bind /tmp/echod-test /usr/local/bin/techo5 && killall techo5'
+scp -O bin/echod-arm root@$DEVICE:/run/echod-test
+ssh root@$DEVICE 'mount --bind /run/echod-test /usr/local/bin/techo5 && killall techo5'
 ```
+
+It goes in `/run`, which is memory, root's alone and not capped, rather than `/tmp`: `/tmp` is bounded
+at 32 MB, which is less than a daemon, and anyone on the device can write to it.
+
+The Echo Dot 5th gen (2022, `cannoli`) has a build of its own, `-tags dot,cannoli` (the MT8519's capture
+off UL9 on card 0, the TLV320ADC5140 or AK5704 microphone converter with playback looped back beside it,
+the MAX98396 or TAS2764 speaker amplifier, and the IS31FL3246 or LP5036 ring; the buttons and the mute
+latch are the Dot 3's), published alongside the Dot 2 and Dot 3 on `techo5-dot`:
+
+```
+cd echod
+go test -tags dot,cannoli ./...
+GOOS=linux GOARCH=arm GOARM=7 CGO_ENABLED=0 go build -tags dot,cannoli -o ../bin/echod-cannoli ./cmd/echod
+```
+
+The Echo Dot 4th gen (2020, `brownie`) is the Dot 5th gen's build with its own board files,
+`-tags dot,cannoli,brownie` (the MT8512's four microphones behind the HiFi DSP, the TAS5805M
+amplifier and the LP5036 ring). techo5-dot's installer builds its image; no release carries it yet.
+
+What is read off the hardware and what is still open (which of the converter's channels is which
+microphone on the top, which of eTDM2's two slots the mono amplifier plays) is said at the top of
+`internal/hardware/mic/device_cannoli.go`, `internal/hardware/speaker/paths_cannoli.go` and
+`internal/hardware/led/led.go` (`ClassRingPrefix`). `echod tools led walk` lights the ring one channel at a
+time, which is how its order is mapped.
 
 ## 4. The root filesystem
 
@@ -124,6 +148,22 @@ microphones instead of their average (`patch-dtb.py`, which needs `python3 -m pi
 | Echo Show 5 2nd gen | `cronos_defconfig` | the default |
 | Echo Show 5 1st gen | `checkers_defconfig` | plus `PATCHES=tools/linux/patches` |
 | Echo Show 8 1st gen | `crown_defconfig` | plus `PATCHES=tools/linux/patches` |
+
+Every board also gets [tools/linux/patches/mt8163](../tools/linux/patches/mt8163) without asking
+(`BASE_PATCHES`; set it empty only to build the tree as it is), two fixes for the SPI bus the
+microphone FPGA is read over (#917):
+
+- `mt8163-0001-spi-late-interrupt-after-timeout.patch`: an SPI interrupt that arrives after its
+  transfer timed out panicked the kernel (a NULL `cur_msg` in `mtk_spi_interrupt`), every hour or two
+  on some 1st gen Show 5s. It backports upstream Linux f83a96e5f033 and makes the driver forget a
+  transfer once it ends or times out, so a late interrupt finds nothing to work on.
+- `mt8163-0002-mic-capture-survives-a-failed-transfer.patch`: the microphone driver tries a failed
+  transfer again instead of stopping the microphones until the stream is reopened, and gives up
+  after 25 failures in a row.
+
+Both are the same fixes the LineageOS Echo Kiosk Satellite project shipped (jxlarrea, issue #78),
+apart from what TECHO5 added to the first: clearing a pending interrupt (a read of `SPI_STATUS0`)
+after the controller is reset, and `READ_ONCE()`/`WRITE_ONCE()` on the transfer the handler works on.
 
 Both 1st gen boards have a mute latch that the 2nd gen doesn't, and `tools/linux/patches` holds three
 fixes for it:
@@ -193,15 +233,33 @@ The `techo5-aec` WebRTC echo canceller is separate from the optional
 [External microphone ASP interface](external-asp.md). Building or installing one does not install or
 enable the other.
 
-## Optional: the GPU helper (Show 8 2nd gen)
+## The GPU helper (every screen model)
 
 [tools/gpu/build.sh](../tools/gpu/build.sh) builds `bin/techo5-gpu-arm`, the helper that draws the
-screen on the Mali-G72 through the kernel's panfrost driver, and
-[tools/linux/build-mesa.sh](../tools/linux/build-mesa.sh) `bin/techo5-mesa-arm.tar.gz`, the cut-down
-Mesa it loads (panfrost, EGL, GLES and GBM, no LLVM). Both run in an armv7 Alpine container with Docker
-(QEMU on an x86_64 host: the helper takes a minute, Mesa about an hour). An athena image
-(`DEVICE_OVERLAY=tools/linux/athena/overlay`) carries them when both are there, and the daemon draws on
-the cores without them, or on a kernel without panfrost.
+screen on the GPU, and [tools/linux/build-mesa.sh](../tools/linux/build-mesa.sh) the cut-down Mesa it
+loads (panfrost, EGL, GLES and GBM, no LLVM). Both run in an armv7 Alpine container with Docker (QEMU
+on an x86_64 host: the helper takes a minute, Mesa about an hour), or with `--cross` in an x86_64
+container with clang and no emulation (Mesa in about ten minutes). A release needs them:
+`release.ps1` refuses a Show, Spot, athena or Skylight rootfs without the helper, its board's Mesa
+and Mesa's licenses (the ThinkSmart View's carries neither). A unit still draws on the cores where
+the GPU cannot be used.
+
+| Model | GPU | Kernel driver | Mesa |
+|---|---|---|---|
+| Show 8 2nd gen (athena) | Mali-G72 MP3 | panfrost (mainline) | `build-mesa.sh` → `bin/techo5-mesa-arm.tar.gz` |
+| Skylight Calendar 15 | Mali-G52 2EE | panfrost (mainline) | the same |
+| Show 5 1st and 2nd gen, Show 8 1st gen, Echo Spot (MT8163) | Mali-T720 MP2 | Arm's kbase (`/dev/mali0`, the vendor 4.9 kernel) | `build-mesa.sh --kbase` → `bin/techo5-mesa-arm-kbase.tar.gz` (run on a 1st gen Show 5 and a Spot; every MT8163 unit's kernel reports the same T720 r1p0) |
+
+athena's and the Skylight's images (`DEVICE_OVERLAY`) carry the helper with the first Mesa; the Show
+and Spot images (no overlay) with the kbase one. With `--kbase`, `build-mesa.sh` applies
+[tools/linux/patches/mesa](../tools/linux/patches/mesa): a backend for Mesa's `pan_kmod` that talks to
+kbase, so panfrost runs on the vendor kernel's own Mali driver with nothing of Arm's or Amazon's in user
+space, and the helper draws on `/dev/fb0` through EGL surfaceless. Those three patches, the helper's
+framebuffer path, the kbase check tools and the `--kbase` and `--cross` builds are bjakra's, from the
+[sauerkraut5](https://github.com/bjakra/sauerkraut5) fork (MIT), first run on a 1st gen Show 5 there;
+a fourth patch ends the helper when kbase ends its context, so the daemon falls back to the cores.
+[tools/gpu/kbase](../tools/gpu/kbase) has the tools that check the path on a unit (a kbase probe, a GL
+smoke test, a job the GPU cannot finish).
 
 ## Optional: the GPU image (Show 5 1st gen)
 
@@ -286,17 +344,6 @@ one (an athena on Amazon's kernel) the daemon doesn't offer Tailscale. The build
 reproducible: the same script gives the same bytes on any machine. A release built from a worktree needs
 it copied into its `bin/` as well, with `tailscaled-arm64.LICENSE`.
 
-## NetBird
-
-No image carries NetBird's client ([docs/netbird.md](netbird.md)): a device downloads it when NetBird
-is turned on, from the release that first published it, checked against the size and SHA-256 in
-`echod/internal/feature/netbird/pinned.go`.
-[tools/linux/build-netbird.sh](../tools/linux/build-netbird.sh) builds `bin/netbird-arm64.tar.gz`, the
-client and its license, from NetBird's own release source, pinned and checked by SHA-256, with a pinned
-Go (Linux, WSL or Git Bash on Windows). The build is reproducible, so the same script gives the bytes
-`pinned.go` names; a new NetBird version means a new build, new values there, and the archive published
-with that release.
-
 ## The Japanese font
 
 No image carries a Japanese font either: a Show or a Spot whose screen language is Japanese downloads
@@ -306,6 +353,34 @@ builds `bin/techo5-noto-sans-jp.tar.gz`, Noto Sans JP (SIL Open Font License) cu
 everyday kanji, with its license, from google/fonts at a pinned commit, with a pinned fontTools
 (`pip install fonttools==4.65.0`). The same script gives the same bytes; release.ps1 checks them against
 the pin.
+
+The emoji font comes the same way: a Show or a Spot downloads it the first time its screen has an emoji
+to draw, pinned in `echod/internal/feature/cjkfont/emoji.go`.
+[tools/fonts/make_emoji_font.py](../tools/fonts/make_emoji_font.py) builds `bin/techo5-noto-emoji.tar.gz`,
+Noto Emoji (the black-and-white one, SIL Open Font License) at one weight with its license, from
+google/fonts at a pinned commit, with the same pinned fontTools.
+
+The color emoji come with it, pinned in `echod/internal/feature/cjkfont/coloremoji.go`.
+[tools/fonts/make_color_emoji_font.py](../tools/fonts/make_color_emoji_font.py) builds
+`bin/techo5-fluent-emoji.tar.gz`, Microsoft's Fluent Emoji Flat art (MIT License) as a COLR version 0
+font, with its license, from microsoft/fluentui-emoji at a pinned commit, checked by one SHA-256 over
+the files it uses (`pip install fonttools==4.65.0 picosvg==0.23.0 skia-pathops==0.9.2 lxml==6.1.3`;
+`--cache DIR` keeps the 3,200 small files it fetches). It takes about a minute. Noto Emoji still draws
+what Fluent has no emoji for.
+
+## The person detection model
+
+The daemon doesn't carry the person detection model either: a Show or a Spot downloads it (about 300 KB)
+the first time person detection is turned on, into `/data/misc/techo5/person`, from the release that
+first published it, checked against the size and SHA-256 in
+`echod/internal/feature/person/pinned.go`. It is TensorFlow's `person_detect.tflite`, unchanged; the
+source keeps it as `echod/internal/feature/person/testdata/person_detect.tflite`, which the tests run
+and check against the pin, and the release publishes that file as `techo5-person-detect.tflite`.
+release.ps1 checks the pinned release still has it.
+
+The wake word models are the exception, on purpose: openWakeWord's front end (`lib/oww/assets`) and
+the stop word (`feature/detect/assets`) stay in the daemon, since hearing the wake word is the
+device's core job and has to work before, or without, any download.
 
 ## Optional: a CPU profile from a device
 
@@ -362,7 +437,7 @@ publishing its own releases needs its own key, a daemon built with its public ke
 `TECHO5_SIGN_KEY` never leaves the maintainer's machine — it is not a GitHub Actions secret, and the
 build itself does not need to happen locally to keep that true. Pushing a release tag runs
 [.github/workflows/build.yml](../.github/workflows/build.yml), which tests every device's build and
-builds `echod-arm`, `echod-arm-dot`, `echod-arm-donut` and `echod-arm-spot`, and the TECHO5 Deck agents, on GitHub's own runners, attesting (via
+builds `echod-arm`, `echod-arm-dot`, `echod-arm-donut`, `echod-arm-cannoli` and `echod-arm-spot`, and the TECHO5 Deck agents, on GitHub's own runners, attesting (via
 Sigstore, keyless) that they came from that exact commit and tag — so anyone, not just the maintainer,
 can check a release actually matches this repo's source instead of trusting that it does.
 

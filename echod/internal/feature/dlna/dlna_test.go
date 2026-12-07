@@ -35,7 +35,8 @@ func call(t *testing.T, f *Feature, service, action, args string) (int, string) 
 }
 
 // A song set by a controller is described back to it as it was given, its name, artist and length read
-// from the description; the transport waits stopped for Play, and a seek is refused with UPnP's code.
+// from the description; the transport waits stopped for Play, and a seek before it is refused with
+// UPnP's code for that.
 func TestAControllerSetsASong(t *testing.T) {
 	f := &Feature{}
 	f.r.f = f
@@ -56,7 +57,7 @@ func TestAControllerSetsASong(t *testing.T) {
 	if !strings.Contains(body, "<CurrentTransportState>STOPPED</CurrentTransportState>") {
 		t.Errorf("GetTransportInfo: %s", body)
 	}
-	if code, body = call(t, f, "AVTransport", "Seek", `<InstanceID>0</InstanceID><Unit>REL_TIME</Unit><Target>0:01:00</Target>`); code != 500 || !strings.Contains(body, "<errorCode>710</errorCode>") {
+	if code, body = call(t, f, "AVTransport", "Seek", `<InstanceID>0</InstanceID><Unit>REL_TIME</Unit><Target>0:01:00</Target>`); code != 500 || !strings.Contains(body, "<errorCode>701</errorCode>") {
 		t.Errorf("Seek: %d %s", code, body)
 	}
 	if code, _ = call(t, f, "AVTransport", "SetAVTransportURI", `<InstanceID>0</InstanceID><CurrentURI>file:///etc/passwd</CurrentURI>`); code != 500 {
@@ -104,11 +105,11 @@ func TestTheDescriptionsAreXML(t *testing.T) {
 // A search for the renderer, or for everything, is understood; anything else is not.
 func TestSearches(t *testing.T) {
 	msg := "M-SEARCH * HTTP/1.1\r\nHOST: 239.255.255.250:1900\r\nMAN: \"ssdp:discover\"\r\nMX: 9\r\nST: " + deviceType + "\r\n\r\n"
-	st, mx, ok := parseSearch([]byte(msg))
-	if !ok || st != deviceType || mx != 5 {
-		t.Errorf("parseSearch = %q %d %v", st, mx, ok)
+	s, ok := parseSearch([]byte(msg))
+	if !ok || s.st != deviceType || s.mx != 5 || s.unicast {
+		t.Errorf("parseSearch = %+v %v", s, ok)
 	}
-	if _, _, ok := parseSearch([]byte("NOTIFY * HTTP/1.1\r\nHOST: 239.255.255.250:1900\r\n\r\n")); ok {
+	if _, ok := parseSearch([]byte("NOTIFY * HTTP/1.1\r\nHOST: 239.255.255.250:1900\r\n\r\n")); ok {
 		t.Error("a NOTIFY was taken for a search")
 	}
 }
@@ -176,5 +177,31 @@ func TestNotFromItself(t *testing.T) {
 	}
 	if err := refuseOwn("tcp", "192.0.2.99:80", nil); err != nil {
 		t.Errorf("a host on the network was refused: %v", err)
+	}
+}
+
+func TestTecho5SourceAttribute(t *testing.T) {
+	onItem := `<DIDL-Lite xmlns="urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/" xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:techo5="urn:techo5:dlna">` +
+		`<item id="1" parentID="0" restricted="1" techo5:source="Plex"><dc:title>Africa</dc:title>` +
+		`<res protocolInfo="http-get:*:audio/flac:*">http://192.0.2.10/song.flac</res></item></DIDL-Lite>`
+	if s := parseSong("http://192.0.2.10/song.flac", onItem); s.source != "Plex" {
+		t.Errorf("on item: source = %q, want Plex", s.source)
+	}
+	onRes := `<DIDL-Lite xmlns="urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/" xmlns:techo5="urn:techo5:dlna">` +
+		`<item id="1" parentID="0" restricted="1"><res protocolInfo="http-get:*:audio/flac:*" techo5:source="  Plex&#x0a;\u202e Music  ">http://192.0.2.10/song.flac</res></item></DIDL-Lite>`
+	onRes = strings.ReplaceAll(onRes, `\u202e`, "\u202e")
+	if s := parseSong("http://192.0.2.10/song.flac", onRes); s.source != "Plex Music" {
+		t.Errorf("cleaned on res: source = %q, want %q", s.source, "Plex Music")
+	}
+	otherNS := `<DIDL-Lite xmlns="urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/" xmlns:other="urn:other:dlna">` +
+		`<item id="1" parentID="0" restricted="1" other:source="Plex"><res protocolInfo="http-get:*:audio/flac:*">http://192.0.2.10/song.flac</res></item></DIDL-Lite>`
+	if s := parseSong("http://192.0.2.10/song.flac", otherNS); s.source != "" {
+		t.Errorf("wrong namespace: source = %q, want empty", s.source)
+	}
+	if got := cleanSource(strings.Repeat("P", 50)); len(got) != sourceMost {
+		t.Errorf("cleanSource length = %d, want %d", len(got), sourceMost)
+	}
+	if got := cleanSource(" \t\r\n\u200b\u202e "); got != "" {
+		t.Errorf("cleanSource non-printable = %q, want empty", got)
 	}
 }

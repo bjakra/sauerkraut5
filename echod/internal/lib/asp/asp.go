@@ -10,6 +10,7 @@ package asp
 
 import (
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 )
@@ -45,6 +46,36 @@ type Set struct {
 	// has either.
 	PEQ    string
 	TrimDB float64
+
+	// IIR is the driver EQ's file where the chain is IIR rather than FIR (the Echo Dot 5th gen, iir.go):
+	// then VolEQ are its volume-dependent EQs, Limits the AFE.cfg its limiters are read from, and EQ,
+	// MBCL and Taps are unused.
+	IIR    string
+	VolEQ  []Bucket
+	Limits string
+
+	// FadeFrames and FadeFrame are the cross-fade the vendor's chain plays on a change of filter:
+	// FadeFrames steps of FadeFrame samples each (fir.go). Zero switches at once. Read out of the
+	// vendor's library for the Echo 2nd gen; the other sets keep switching at once until theirs is.
+	FadeFrames, FadeFrame int
+
+	// VendorDynamics runs the compressor and limiters as the vendor's library does (vendordyn.go),
+	// rather than mbcl.go's: established for the Echo 2nd gen and the Echo Spot.
+	VendorDynamics bool
+
+	// UserEQ is the file of the listener's own EQ as the vendor's chain runs it (usereq.go), where it
+	// is established; the other sets keep TECHO5's own shelves (tone.go).
+	UserEQ string
+
+	// FlatAlerts is a set whose vendor chain sets the listener's control flat while speech or an alarm
+	// plays (the Echo Dot 5th gen's).
+	FlatAlerts bool
+
+	// MixAfter is a set whose vendor chain runs the stereo source through the tuning as two linked
+	// channels and only then mixes them for a single driver (the Echo Dot 5th gen's ChannelMapper:
+	// 0.5 L + 0.5 R after the limiters), so wide stereo is held down by its louder side. Elsewhere a
+	// mono driver's tuning gets the mix.
+	MixAfter bool
 }
 
 // Bucket is one EQ file and the fraction of full volume it reaches up to.
@@ -102,13 +133,17 @@ var (
 	}
 
 	// Spot ("Rook") is a third design again: one filter for every volume ("Volume Boundary": [100]),
-	// half the length of the others, and a compressor chosen by speaker power mode and by whether
-	// what is playing is audio or video. A mains-powered unit playing audio is MBCL_2W_Audio.cfg.
+	// half the length of the others, UserEQ in front of it, and the vendor's compressor and limiters
+	// chosen by speaker power mode and by whether what is playing is audio or video. A mains-powered
+	// unit playing audio is MBCL_2W_Audio.cfg, which bypasses the pre-filter and puts +10 dB and +6 dB
+	// of input gain on the two low bands where the Spot's FIR lifts only ~3 dB.
 	Spot = Set{
-		Name: "spot",
-		EQ:   []Bucket{{1.0, "EQ.cfg"}},
-		MBCL: "MBCL_2W_Audio.cfg",
-		Taps: tapsShort,
+		Name:           "spot",
+		EQ:             []Bucket{{1.0, "EQ.cfg"}},
+		MBCL:           "MBCL_2W_Audio.cfg",
+		UserEQ:         "UserEQ.cfg",
+		Taps:           tapsShort,
+		VendorDynamics: true,
 	}
 
 	// Radar is the Echo 2nd gen, whose chain has two stages none of the others do. Its AFE.cfg's
@@ -132,9 +167,33 @@ var (
 			{0.8, "EQ_80.cfg"}, {1.0, "EQ_100.cfg"},
 		},
 		MBCL:   "MBCL.cfg",
+		UserEQ: "UserEQ.cfg",
 		Taps:   tapsRadar,
 		PEQ:    "ParametricEQ.cfg",
 		TrimDB: 3,
+
+		// The vendor's 50 steps of its 384-sample frame: 400 ms to move between filters.
+		FadeFrames:     50,
+		FadeFrame:      384,
+		VendorDynamics: true,
+	}
+
+	// Cannoli is the Echo Dot 5th gen: sixteen biquads for the driver, a volume EQ of four in front of
+	// them in ten steps ("Volume Levels": [10, 20, ..., 100]), and two limiters (iir.go). Its directory
+	// holds an EQ_100.cfg its AFE.cfg never names, so it is asked for by name too (LoadSet).
+	Cannoli = Set{
+		Name: "cannoli",
+		IIR:  "Singleton_DEQ.cfg",
+		VolEQ: []Bucket{
+			{0.1, "VolEQ_10.cfg"}, {0.2, "VolEQ_20.cfg"}, {0.3, "VolEQ_30.cfg"}, {0.4, "VolEQ_40.cfg"},
+			{0.5, "VolEQ_50.cfg"}, {0.6, "VolEQ_60.cfg"}, {0.7, "VolEQ_70.cfg"}, {0.8, "VolEQ_80.cfg"},
+			{0.9, "VolEQ_90.cfg"}, {1.0, "VolEQ_100.cfg"},
+		},
+		Limits:         "AFE.cfg",
+		UserEQ:         "UserEQ.cfg",
+		VendorDynamics: true,
+		MixAfter:       true,
+		FlatAlerts:     true,
 	}
 )
 
@@ -180,6 +239,16 @@ type Tuning struct {
 	filters [][]float32 // one filter per bucket, in Set.EQ order
 	peq     []peqFilter
 	mbcl    mbcl
+	user    *userEQ // the vendor's user EQ, where the set has one that loaded (usereq.go)
+	userErr error   // why a set's user EQ did not load, which leaves it on TECHO5's own shelves
+	dir     string  // where its files are: AFE.cfg's volume table (VolumeTable) is read from there
+
+	// An IIR set's (iir.go): the driver EQ and the file it came from, a volume EQ per bucket, and the
+	// limiters.
+	driver     []iirSection
+	driverFile string
+	volEQ      [][]iirSection
+	limits     limits
 }
 
 // Load reads the tuning a directory holds, normally VendorDir: whichever set it is, with a filter
@@ -198,7 +267,7 @@ func VendorSet(dir, name string) (*Tuning, error) {
 	if name == "" {
 		return Load(dir)
 	}
-	for _, s := range []Set{Dot, Show, Crown, Spot, Radar} {
+	for _, s := range []Set{Dot, Show, Crown, Spot, Radar, Cannoli} {
 		if s.Name == name {
 			return LoadSet(dir, s)
 		}
@@ -209,7 +278,17 @@ func VendorSet(dir, name string) (*Tuning, error) {
 // LoadSet reads one named set, for a test that has files of its own, or for a board whose files do
 // not say which they are.
 func LoadSet(dir string, set Set) (*Tuning, error) {
-	t := &Tuning{set: set}
+	t := &Tuning{set: set, dir: dir}
+	if set.UserEQ != "" {
+		// Not loading is not fatal: the tuning plays, and the listener's control is TECHO5's own.
+		t.user, t.userErr = readUserEQ(filepath.Join(dir, set.UserEQ))
+	}
+	if set.IIR != "" {
+		if err := t.loadCannoli(dir); err != nil {
+			return nil, err
+		}
+		return t, nil
+	}
 	for _, e := range set.EQ {
 		h, err := readFloats(filepath.Join(dir, e.Name), set.Taps)
 		if err != nil {
@@ -234,7 +313,18 @@ func LoadSet(dir string, set Set) (*Tuning, error) {
 	return t, nil
 }
 
-// Name is which set this is: "dot", "show", "crown", "spot" or "radar".
+// UserEQ reports whether the listener's control is the vendor's own user EQ (usereq.go), and, where
+// the set has one that did not load, why not.
+func (t *Tuning) UserEQ() (bool, error) { return t.user != nil, t.userErr }
+
+// FlatAlerts reports whether the listener's control goes flat while speech or an alarm plays
+// (Set.FlatAlerts).
+func (t *Tuning) FlatAlerts() bool { return t.set.FlatAlerts }
+
+// MixAfter reports whether the vendor mixes a single driver's channels after the tuning (Set.MixAfter).
+func (t *Tuning) MixAfter() bool { return t.set.MixAfter }
+
+// Name is which set this is: "dot", "show", "crown", "spot", "radar" or "cannoli".
 func (t *Tuning) Name() string { return t.set.Name }
 
 // Bucket is which filter a fraction of full volume uses: the first one the volume reaches up to, and
@@ -255,8 +345,27 @@ type Chain struct {
 	tone   *tone
 	fir    *fir
 	peq    []*biquad
-	comp   *mbclState
+	comp   dynamics
 	trim   float32
+
+	// An IIR set's: the volume EQ, whose coefficients follow the volume, and the driver EQ.
+	volEQ  cascade
+	bucket int
+	driver cascade
+
+	// volume is the share of full volume the FIR's filter was last chosen for, -1 before the first.
+	volume float64
+
+	block int
+}
+
+// dynamics is what holds the tuning's lift off the driver: the compressor on the FIR sets, the two
+// limiters on the Echo Dot 5th gen.
+type dynamics interface {
+	process(x []float32)
+	reset()
+	// delay is how many samples late it lets a stream of blocks of block samples out.
+	delay(block int) int
 }
 
 // Chain builds the processing state for a stream of the given block size. Every call to Process must
@@ -265,46 +374,196 @@ func (t *Tuning) Chain(block int) (*Chain, error) {
 	if block <= 0 {
 		return nil, fmt.Errorf("asp: a block is %d samples", block)
 	}
+	if t.set.IIR != "" {
+		top := len(t.volEQ) - 1
+		return &Chain{
+			tuning: t,
+			tone:   t.newTone(),
+			volEQ:  newCascade(t.volEQ[top]),
+			bucket: top,
+			driver: newCascade(t.driver),
+			comp:   t.iirDynamics(block, 1),
+			trim:   1,
+			block:  block,
+		}, nil
+	}
 	if t.mbcl.Bypass {
 		return nil, fmt.Errorf("asp: %s asks to be bypassed", t.set.MBCL)
 	}
 
-	comp, err := newMBCL(t.mbcl, Rate)
+	var (
+		comp dynamics
+		err  error
+	)
+	if t.set.VendorDynamics {
+		comp, err = newVendorMBCL(t.mbcl, Rate, block)
+	} else {
+		comp, err = newMBCL(t.mbcl, Rate)
+	}
 	if err != nil {
 		return nil, err
 	}
+	f := newFIR(t.filters, block)
+	f.fade(t.set.FadeFrames, t.set.FadeFrame)
 	return &Chain{
 		tuning: t,
-		tone:   newTone(Tone{}, Rate),
-		fir:    newFIR(t.filters, block),
+		tone:   t.newTone(),
+		fir:    f,
 		peq:    newPEQ(t.peq, Rate),
 		comp:   comp,
 		trim:   float32(dbToLinear(t.set.TrimDB)),
+		volume: -1,
+		block:  block,
 	}, nil
+}
+
+// Delay is how many samples late the chain lets its input out: the look-ahead of its dynamics, their
+// re-framing where the block is not a multiple of their frame, and a FIR's main tap. A sound placed in
+// time leads by it.
+func (c *Chain) Delay() int { return c.comp.delay(c.block) + c.tuning.firPeak() }
+
+// firPeak is where the loudest bucket's filter peaks, 0 for an IIR set.
+func (t *Tuning) firPeak() int {
+	if len(t.filters) == 0 {
+		return 0
+	}
+	h, at := t.filters[len(t.filters)-1], 0
+	for i, v := range h {
+		if math.Abs(float64(v)) > math.Abs(float64(h[at])) {
+			at = i
+		}
+	}
+	return at
 }
 
 // Volume tells the chain what fraction of full volume is playing, so it uses the filter the vendor
 // meant for it. On the Show the quieter buckets are not the same shape turned down: they carry more
 // bass and treble, which is the loudness compensation the tuning exists for. The Dot's are one shape
 // at different gains (Set).
-func (c *Chain) Volume(of float64) { c.fir.use(c.tuning.Bucket(of)) }
+func (c *Chain) Volume(of float64) {
+	if c.fir == nil {
+		if b := c.tuning.volBucket(of); b != c.bucket {
+			c.volEQ.use(c.tuning.volEQ[b])
+			c.bucket = b
+		}
+		// The Echo Dot 5th gen's full-band ceiling goes by the same steps (limits, iir.go).
+		if l, ok := c.comp.(ceilinged); ok {
+			l.volume(c.bucket)
+		}
+		return
+	}
+	// Only a change of volume chooses again: on a set that fades (Set.FadeFrames), choosing starts a
+	// fade, and the write loop tells the chain the volume every period.
+	if of != c.volume {
+		c.volume = of
+		c.fir.use(c.tuning.Bucket(of))
+	}
+}
 
-// SetTone puts the listener's own shelves in front of the tuning, or takes them out. It is called
-// between blocks, from whoever owns the chain.
-func (c *Chain) SetTone(t Tone) { c.tone = newTone(t, Rate) }
+// UltrasoundLevel is how loud, as a linear peak, a tone may go under what this tuning plays at a
+// fraction of full volume without the sum passing the full-band limiter's own ceiling: the headroom
+// the Echo Dot 5th gen's USPD FBL Throttling table keeps for presence detection's ultrasound (limits,
+// iir.go). -13.4 dBFS up to 80 %, -16.6 at 90 % and -20.2 at the top. False for a tuning without the
+// table.
+func (t *Tuning) UltrasoundLevel(of float64) (float64, bool) {
+	u := t.limits.USPD
+	if len(u) == 0 {
+		return 0, false
+	}
+	b := max(0, min(t.volBucket(of), len(u)-1))
+	return max(0, dbToLinear(t.limits.Fullband.ThresholdDB)-dbToLinear(u[b])), true
+}
+
+// Throttle tells the chain how hot the unit is, as the kernel's audio_cooler state: 0 for not at all,
+// up to 3. On the Echo Dot 5th gen that lowers the limiters as Fire OS does (limits, iir.go); the other
+// sets have no table for it, and nothing changes. It is called between blocks, from whoever owns the
+// chain.
+func (c *Chain) Throttle(state int) {
+	if l, ok := c.comp.(ceilinged); ok {
+		l.throttle(state)
+	}
+}
+
+// ceilinged is dynamics whose ceilings the volume and the temperature lower: the Echo Dot 5th gen's
+// two limiters, ours (limited) or the vendor's (blockDyn).
+type ceilinged interface {
+	volume(level int)
+	throttle(state int)
+}
+
+// iirDynamics is an IIR set's limiters for a stream of the given block size over channels that share
+// them: the vendor's block limiters where the set has them (Set.VendorDynamics), ours otherwise, which
+// only run one channel.
+func (t *Tuning) iirDynamics(block, channels int) dynamics {
+	if t.set.VendorDynamics {
+		return newBlockDyn(t.limits, Rate, channels, block)
+	}
+	return newLimited(t.limits, Rate)
+}
+
+// newTone is the listener's control for a chain: the vendor's user EQ where the tuning has one
+// (usereq.go), TECHO5's shelves otherwise, flat.
+func (t *Tuning) newTone() *tone {
+	if t.user != nil {
+		return newUserTone(Tone{}, t.user, Rate)
+	}
+	return newTone(Tone{}, Rate)
+}
+
+// SetTone sets the listener's own control in front of the tuning. It is called between blocks, from
+// whoever owns the chain. Its filters are designed again in place and keep their history, as the
+// vendor's user EQ does, so a change moves the sound without a click.
+func (c *Chain) SetTone(t Tone) { c.tone.set(t) }
 
 // Process applies the tuning to one block in place. Samples are full scale at ±1, which is what the
 // compressor's thresholds are in dB of.
 func (c *Chain) Process(x []float32) {
+	c.front(x)
+	c.comp.process(x)
+	c.trimOut(x)
+}
+
+// front is everything in front of the compressor: the listener's control, the FIR (or the IIR set's
+// volume and driver EQs) and the parametric EQ.
+func (c *Chain) front(x []float32) {
 	c.tone.process(x)
-	c.fir.process(x)
-	for _, f := range c.peq {
+	if c.fir != nil {
+		c.fir.process(x)
+	} else {
+		c.volEQ.process(x)
+		c.driver.process(x)
+	}
+	cascade64(c.peq, x)
+}
+
+// cascade64 runs sections one after another over x, each sample through all of them in double and
+// rounded to float32 once at the end, rather than once per section.
+func cascade64(fs []*biquad, x []float32) {
+	switch len(fs) {
+	case 0:
+	case 1:
+		f := fs[0]
 		for i, v := range x {
-			x[i] = f.step(v)
+			x[i] = float32(f.step64(float64(v)))
+		}
+	case 2:
+		f, g := fs[0], fs[1]
+		for i, v := range x {
+			x[i] = float32(g.step64(f.step64(float64(v))))
+		}
+	default:
+		for i, v := range x {
+			y := float64(v)
+			for _, f := range fs {
+				y = f.step64(y)
+			}
+			x[i] = float32(y)
 		}
 	}
-	c.comp.process(x)
+}
 
+// trimOut is the fixed gain after the compressor.
+func (c *Chain) trimOut(x []float32) {
 	// The trim comes after the limiter, so the Echo 2nd gen's 3 dB on a -3 dB ceiling reaches full
 	// scale, and a lookahead limiter's overshoot would then pass it. Full scale is the ceiling: past
 	// it the sample is the speaker's to clip (clamp16), and this keeps it from having to.
@@ -320,7 +579,12 @@ func (c *Chain) Process(x []float32) {
 // then, and starting from silence is better than smearing that across what is playing now.
 func (c *Chain) Reset() {
 	c.tone.reset()
-	c.fir.reset()
+	if c.fir != nil {
+		c.fir.reset()
+	} else {
+		c.volEQ.reset()
+		c.driver.reset()
+	}
 	for _, f := range c.peq {
 		f.z1, f.z2 = 0, 0
 	}

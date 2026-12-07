@@ -1,4 +1,4 @@
-//go:build !dot
+//go:build !dot && !panel
 
 package video
 
@@ -30,8 +30,19 @@ func TestMain(m *testing.M) {
 
 func fakeFFmpeg() {
 	args := os.Args[1:]
+	if p := os.Getenv("TECHO5_FAKE_ARGS"); p != "" {
+		// Each run's arguments, a line each, for a test to see how it was started.
+		if f, err := os.OpenFile(p, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600); err == nil {
+			_, _ = f.WriteString(strings.Join(args, " ") + "\n")
+			f.Close()
+		}
+	}
 	if !slices.Contains(args, "pipe:3") {
-		os.Stderr.WriteString(probeMP4)
+		probe := probeMP4
+		if os.Getenv("TECHO5_FAKE_LIVE") != "" {
+			probe = strings.Replace(probe, "Duration: 00:10:34.53", "Duration: N/A", 1)
+		}
+		os.Stderr.WriteString(probe)
 		os.Exit(1)
 	}
 	size, _ := strconv.Atoi(os.Getenv("TECHO5_FAKE_FRAME"))
@@ -201,6 +212,41 @@ func TestACoveredVideoPausesUnderIt(t *testing.T) {
 	}
 }
 
+// A video is running, for a stop said to the device, while it plays and while something over it holds
+// it paused (a turn's listening screen, where the "stop" is said), and not once somebody paused it or
+// it has stopped.
+func TestAVideoRunsWhileCoveredNotWhilePaused(t *testing.T) {
+	f := fake(t, 100000, true)
+	if f.Running() {
+		t.Error("running with no video")
+	}
+	if _, err := f.Play(Request{URL: "http://192.168.1.20/a.mp4"}); err != nil {
+		t.Fatal(err)
+	}
+	until(t, f, Playing)
+	if !f.Running() {
+		t.Error("a playing video is not running")
+	}
+	f.Covered(true)
+	until(t, f, Paused)
+	if !f.Running() {
+		t.Error("a video paused under a cover is not running")
+	}
+	f.Covered(false)
+	until(t, f, Playing)
+	f.Pause()
+	until(t, f, Paused)
+	if f.Running() {
+		t.Error("a video somebody paused is running")
+	}
+	f.Resume()
+	until(t, f, Playing)
+	f.Stop()
+	if f.Running() {
+		t.Error("a stopped video is running")
+	}
+}
+
 // The first DLNA video from an address asks on the screen: Not now leaves it and refuses that address
 // for a while; Allow plays it and remembers the address, which does not ask again.
 func TestADLNAVideoAsksFirst(t *testing.T) {
@@ -319,8 +365,11 @@ func TestTheDecoderIsBounded(t *testing.T) {
 			t.Errorf("%s: %q", want, line)
 		}
 	}
-	if !strings.Contains(out, "nice=5") || !strings.Contains(out, "oom=1000") {
-		t.Errorf("not niced: %s", out)
+	// niceness is relative to the daemon, so a test run under nice (a shared build box) expects its own
+	// level plus 5, capped where the kernel caps it.
+	want := "nice=" + strconv.Itoa(min(ownNice(t)+5, 19))
+	if !strings.Contains(out, want) || !strings.Contains(out, "oom=1000") {
+		t.Errorf("not niced (want %s): %s", want, out)
 	}
 }
 
@@ -492,4 +541,20 @@ func TestTheVideoErrorSensor(t *testing.T) {
 	if _, err := f.Play(Request{URL: "file:///etc/passwd"}); err == nil {
 		t.Fatal("a file was played")
 	}
+}
+
+// ownNice is this test process's nice level, the 19th field of /proc/self/stat (after the command in
+// parentheses, which may hold spaces).
+func ownNice(t *testing.T) int {
+	b, err := os.ReadFile("/proc/self/stat")
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := string(b)
+	f := strings.Fields(s[strings.LastIndexByte(s, ')')+1:])
+	n, err := strconv.Atoi(f[16])
+	if err != nil {
+		t.Fatal(err)
+	}
+	return n
 }

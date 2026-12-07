@@ -1,8 +1,11 @@
 package home
 
 import (
+	"context"
 	"errors"
+	"image/color"
 	"log/slog"
+	"maps"
 	"slices"
 	"strconv"
 	"strings"
@@ -26,6 +29,9 @@ const (
 	// month's events.
 	calendarsEvery = 10 * time.Minute
 	eventsEvery    = 15 * time.Minute
+
+	// calendarFreshFor is how old a month's copy may be when the calendar page opens (FreshenCalendar).
+	calendarFreshFor = time.Minute
 
 	// monthsKept is how many months' events are kept at once: this one, the next, and a few looked at.
 	monthsKept = 6
@@ -80,6 +86,8 @@ var calendar struct {
 	listAt   time.Time
 	listBusy bool
 	months   map[string]*calendarMonth
+	// colors is the color picked in Home Assistant for each calendar that has one, read with the list.
+	colors map[string]color.RGBA
 }
 
 // calendarMonth is one month's events, from the sources chosen when it was read.
@@ -88,13 +96,34 @@ type calendarMonth struct {
 	sources string // the chosen calendars they were read for, joined
 	at      time.Time
 	busy    bool
+	// failed is whether the last read got nothing from any of the chosen calendars, every one of them
+	// refused or missing: the page says so instead of reading on and on. A read that works clears it.
+	failed bool
 }
+
+// CalendarTrouble is why a month's events are not there to show: none, the device has no way to read
+// them, or every calendar failed when they were read.
+type CalendarTrouble int
+
+const (
+	CalendarFine     CalendarTrouble = iota
+	CalendarNoAccess                 // no Home Assistant token, and no link among the calendars
+	CalendarFailed                   // each calendar failed; read again every minute
+)
 
 // Calendars is Home Assistant's calendars as last read, starting a read in the background when that
 // is stale; it never waits.
 func (f *Feature) Calendars() []hass.Calendar {
 	calendar.Lock()
 	defer calendar.Unlock()
+	f.freshCalendars()
+	// The calendars read from their iCal address come after Home Assistant's.
+	return append(slices.Clone(calendar.list), linkCalendars()...)
+}
+
+// freshCalendars starts a read of Home Assistant's calendars, and then of their colors, when the list
+// is stale and none is under way. The caller holds calendar's lock.
+func (f *Feature) freshCalendars() {
 	if time.Since(calendar.listAt) > calendarsEvery && !calendar.listBusy && hass.Get().Ready() {
 		calendar.listBusy = true
 		go func() {
@@ -110,11 +139,63 @@ func (f *Feature) Calendars() []hass.Calendar {
 			calendar.Unlock()
 			if err == nil {
 				f.Changed.Emit(struct{}{})
+				f.readCalendarColors(list)
 			}
 		}()
 	}
-	// The calendars read from their iCal address come after Home Assistant's.
-	return append(slices.Clone(calendar.list), linkCalendars()...)
+}
+
+// readCalendarColors reads the colors picked in Home Assistant for its calendars, all of them in one
+// command, after the list they are on. One that cannot be read leaves the colors as they were: an older
+// Home Assistant without the command, or a moment the websocket is down, keeps the device's own.
+func (f *Feature) readCalendarColors(list []hass.Calendar) {
+	ids := make([]string, 0, len(list))
+	for _, c := range list {
+		ids = append(ids, c.ID)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	hexes, err := hass.Get().CalendarColors(ctx, ids)
+	if err != nil {
+		slog.Debug("calendar: reading the calendars' colors failed", "err", err)
+		return
+	}
+	colors := map[string]color.RGBA{}
+	for id, hex := range hexes {
+		if c, ok := hexColor(hex); ok {
+			colors[id] = c
+		}
+	}
+	calendar.Lock()
+	same := maps.Equal(colors, calendar.colors)
+	calendar.colors = colors
+	calendar.Unlock()
+	if !same {
+		calendarVersion.Add(1)
+		f.Changed.Emit(struct{}{})
+	}
+}
+
+// hexColor is a color written "#rrggbb", as Home Assistant keeps a calendar's.
+func hexColor(hex string) (color.RGBA, bool) {
+	if len(hex) != 7 || hex[0] != '#' {
+		return color.RGBA{}, false
+	}
+	v, err := strconv.ParseUint(hex[1:], 16, 32)
+	if err != nil {
+		return color.RGBA{}, false
+	}
+	return color.RGBA{uint8(v >> 16), uint8(v >> 8), uint8(v), 255}, true
+}
+
+// CalendarColor is the color picked in Home Assistant for a calendar, if it has one. Asking starts a
+// read of the calendars, and their colors, when those are stale, as Calendars does; it never waits.
+func (f *Feature) CalendarColor(id string) (color.RGBA, bool) {
+	calendar.Lock()
+	defer calendar.Unlock()
+	f.freshCalendars()
+	c, ok := calendar.colors[id]
+	return c, ok
 }
 
 // CalendarSources is the calendars this device shows, in the order chosen; none is no calendar.
@@ -159,9 +240,22 @@ func (f *Feature) SetCalendarSources(ids []string) error {
 // MonthEvents is the events of the month holding month, on this device's calendars, and whether they
 // have been read for the calendars chosen now. It starts a read when the month is missing or stale.
 func (f *Feature) MonthEvents(month time.Time) ([]hass.Event, bool) {
+	events, ok, _ := f.MonthRead(month)
+	return events, ok
+}
+
+// CalendarReadable is whether the calendars chosen can be read at all: with a Home Assistant token, or
+// a link among them, which needs none.
+func (f *Feature) CalendarReadable() bool {
+	return hass.Get().Ready() || slices.ContainsFunc(f.CalendarSources(), isLink)
+}
+
+// MonthRead is MonthEvents and, when the events are not there, why not: a month still being read for
+// the first time is CalendarFine.
+func (f *Feature) MonthRead(month time.Time) ([]hass.Event, bool, CalendarTrouble) {
 	sources := f.CalendarSources()
 	if len(sources) == 0 {
-		return nil, true
+		return nil, true, CalendarFine
 	}
 	first := time.Date(month.Year(), month.Month(), 1, 0, 0, 0, 0, time.Local)
 	key, joined := first.Format("2006-01"), strings.Join(sources, ",")
@@ -183,9 +277,27 @@ func (f *Feature) MonthEvents(month time.Time) ([]hass.Event, bool) {
 		go f.readMonth(key, first, sources, joined)
 	}
 	if m.sources != joined {
-		return nil, false
+		switch {
+		case !readable:
+			return nil, false, CalendarNoAccess
+		case m.failed:
+			return nil, false, CalendarFailed
+		}
+		return nil, false, CalendarFine
 	}
-	return slices.Clone(m.events), true
+	return slices.Clone(m.events), true, CalendarFine
+}
+
+// FreshenCalendar has the months read again at their next look when their copy is over a minute old,
+// as when the calendar page is opened: a change made in Home Assistant a moment ago is on it then.
+func (f *Feature) FreshenCalendar() {
+	calendar.Lock()
+	defer calendar.Unlock()
+	for _, m := range calendar.months {
+		if !m.busy && time.Since(m.at) > calendarFreshFor {
+			m.at = time.Time{}
+		}
+	}
 }
 
 // readMonth reads a month's events from each chosen calendar. One calendar failing - a login that ran
@@ -225,10 +337,19 @@ func (f *Feature) readMonth(key string, first time.Time, sources []string, joine
 	m.busy = false
 	if !ok {
 		m.at = time.Now().Add(time.Minute - eventsEvery) // try again in a minute
+		// Every calendar failed, not one skipped for want of a token: the page says it couldn't read
+		// them, once, rather than reading on and on.
+		tried := hass.Get().Ready() || slices.ContainsFunc(sources, isLink)
+		changed := tried && !m.failed && m.sources != joined
+		m.failed = m.failed || tried
 		calendar.Unlock()
+		if changed {
+			calendarVersion.Add(1)
+			f.Changed.Emit(struct{}{})
+		}
 		return
 	}
-	m.events, m.sources, m.at = events, joined, time.Now()
+	m.events, m.sources, m.at, m.failed = events, joined, time.Now(), false
 	calendar.Unlock()
 	calendarVersion.Add(1)
 	f.Changed.Emit(struct{}{})

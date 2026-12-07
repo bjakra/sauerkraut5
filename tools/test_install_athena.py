@@ -149,10 +149,14 @@ def entries_bytes(t):
 def stock_boot(cfgs=((['amzn,athena-pvt', 'amzn,athena-dvt', 'amzn,athena'], 1),
                      (['amzn,athena-evt', 'amzn,athena'], 1),
                      (['amzn,theia-proto', 'amzn,theia'], 0)),
-               tables=(TABLE_A, TABLE_B)):
+               tables=(TABLE_A, TABLE_B), last=None):
     """A made-up Fire OS boot image: a 32-bit zImage-like kernel with a gzip payload holding the tables
-    as Amazon's kernel lays them out (A, preboot, B, preboot), then one DTB per board revision."""
-    raw = b'\xff' * (1 << 20) + b''.join(entries_bytes(t) + entries_bytes(PREBOOT) for t in tables) + b'\xff' * 4096
+    as Amazon's kernel lays them out (A, preboot, B, preboot), then one DTB per board revision. With last,
+    the last table is followed by those entries instead of its preboot (#535)."""
+    runs = [entries_bytes(t) + entries_bytes(PREBOOT) for t in tables]
+    if last is not None:
+        runs[-1] = entries_bytes(tables[-1]) + entries_bytes(last)
+    raw = b'\xff' * (1 << 20) + b''.join(runs) + b'\xff' * 4096
     z = io.BytesIO()
     with gzip.GzipFile(fileobj=z, mode='wb', mtime=0) as g:
         g.write(raw)
@@ -434,6 +438,23 @@ class MadeUpStock(unittest.TestCase):
         _, letter, _, _, _ = inst.stock_amp_tuning(img, ['amzn,athena-evt', 'amzn,athena'])
         self.assertEqual(letter, 'B')
 
+    def test_entries_after_the_last_table_are_left_off(self):
+        # #535: a LineageOS-era kernel puts six entry-like words after table B, where Fire OS has none.
+        extra = [(0x10 + i, i) for i in range(6)]
+        blob, letter, desc, _, _ = inst.stock_amp_tuning(stock_boot(last=extra), None)
+        self.assertEqual((letter, blob), ('B', inst.mainline_table(TABLE_B)))
+        self.assertIn('6 trailing entries', desc)
+
+    def test_too_many_entries_after_the_table_are_not_left_off(self):
+        extra = [(0x10 + i, i) for i in range(inst.MAX_TRAILING + 1)]
+        with self.assertRaisesRegex(Fail, 'not known yet'):
+            inst.stock_amp_tuning(stock_boot(last=extra), None)
+
+    def test_a_known_table_is_taken_whole(self):
+        blob, _, desc, _, _ = inst.stock_amp_tuning(stock_boot(), None)
+        self.assertEqual(blob, inst.mainline_table(TABLE_B))
+        self.assertNotIn('left off', desc)
+
     def test_unknown_table(self):
         inst.KNOWN_AMP_TABLES.clear()
         with self.assertRaisesRegex(Fail, 'not known yet'):
@@ -593,6 +614,45 @@ class SimulatedTWRP(unittest.TestCase):
             self.assertIn('--for-someone-else', err or '', extra)
             self.assertIn(extra[0], err, extra)
 
+    def test_let_add_writes_the_marker_and_no_key(self):
+        u = self.unit()
+        pub = os.path.join(self.tmp, 'id.pub')
+        with open(pub, 'w') as f:
+            f.write('ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExample made-up\n')
+        out, err = self.install(u, '--let-home-assistant-add', '--ssh-key', pub, *self.mainline_args())
+        self.assertIsNone(err, out)
+        # The name and SSH key as usual; the marker echod turns into a window, and no key anywhere.
+        self.assertTrue(self.has(u, 'data/techo5/misc/techo5/name'))
+        self.assertTrue(self.has(u, 'data/techo5/misc/techo5/ssh/authorized_keys'))
+        self.assertEqual(u.get('data/techo5/misc/techo5/adopt-on-first-start'), b'')
+        self.assertFalse(self.has(u, 'data/techo5/misc/techo5/psk'))
+        self.assertFalse(self.has(u, 'data/techo5/misc/techo5/firstrun'))
+        self.assertFalse(os.path.exists(os.path.join(self.tmp, 'backups', 'SIMULATED', 'home-assistant.key')))
+        self.assertNotIn('encryption key, paste', out)
+        self.assertIn('within 30 minutes', out)
+
+    def test_let_add_removes_a_key_from_an_earlier_install(self):
+        u = self.unit()
+        out, err = self.install(u, *self.mainline_args())
+        self.assertIsNone(err, out)
+        self.assertTrue(self.has(u, 'data/techo5/misc/techo5/psk'))
+        out, err = self.install(u, '--let-home-assistant-add', *self.mainline_args())
+        self.assertIsNone(err, out)
+        self.assertFalse(self.has(u, 'data/techo5/misc/techo5/psk'))
+        self.assertEqual(u.get('data/techo5/misc/techo5/adopt-on-first-start'), b'')
+
+    def test_usual_install_leaves_no_let_add_marker(self):
+        u = self.unit()
+        out, err = self.install(u, *self.mainline_args())
+        self.assertIsNone(err, out)
+        self.assertFalse(self.has(u, 'data/techo5/misc/techo5/adopt-on-first-start'))
+
+    def test_let_add_cannot_be_combined_with_a_key_or_a_gift(self):
+        for extra, name in ((['--key-file', 'k.key'], True), (['--for-someone-else'], False)):
+            out, err = self.install(self.unit(), '--let-home-assistant-add', *self.mainline_args(), *extra, name=name)
+            self.assertIn('--let-home-assistant-add', err or '', extra)
+            self.assertIn(extra[0], err, extra)
+
     def test_mainline_install(self):
         u = self.unit()
         out, err = self.install(u, *self.mainline_args())
@@ -745,9 +805,9 @@ class SimulatedTWRP(unittest.TestCase):
         conf = 'data/techo5/techo5-linux/wpa_supplicant.conf'
         home = 'Home'.encode().hex()
         u.put(conf, 'ctrl_interface=/run/wpa\nupdate_config=0\n'
-                    'network={\n\tssid=%s\n\tpsk=%s\n}\n'
+                    'network={\n\tssid=%s\n\tscan_ssid=1\n\tpsk=%s\n}\n'
                     'network={\n\tssid="Home"\n\tpsk="an old one"\n}\n'
-                    'network={\n\tssid=%s\n\tpsk=%s\n}\n' % ('aa' * 4, 'bb' * 32, home, 'cc' * 32))
+                    'network={\n\tssid=%s\n\tscan_ssid=1\n\tpsk=%s\n}\n' % ('aa' * 4, 'bb' * 32, home, 'cc' * 32))
         passfile = os.path.join(self.tmp, 'pass.txt')
         with open(passfile, 'wb') as f:
             f.write(b'\xef\xbb\xbfcorrect horse\r\n')  # as Notepad saves it
@@ -756,8 +816,8 @@ class SimulatedTWRP(unittest.TestCase):
         got = u.get(conf).decode()
         want_psk = hashlib.pbkdf2_hmac('sha1', b'correct horse', b'Home', 4096, 32).hex()
         self.assertEqual(got, 'ctrl_interface=/run/wpa\nupdate_config=0\n'
-                              'network={\n\tssid=%s\n\tpsk=%s\n}\n'
-                              'network={\n\tssid=%s\n\tpsk=%s\n}\n' % ('aa' * 4, 'bb' * 32, home, want_psk))
+                              'network={\n\tssid=%s\n\tscan_ssid=1\n\tpsk=%s\n}\n'
+                              'network={\n\tssid=%s\n\tscan_ssid=1\n\tpsk=%s\n}\n' % ('aa' * 4, 'bb' * 32, home, want_psk))
 
     def test_nothing_unmounted_before_confirm(self):
         u = self.unit()
@@ -1201,7 +1261,7 @@ class MergeWifi(unittest.TestCase):
                     'network={\n\tssid=4f6c64\n\tkey_mgmt=NONE\n}\nnetwork={\n\tssid=4E6577\n\tpsk=%s\n}' % ('cd' * 32))
         self.assertEqual(inst.merge_wifi(existing, *self.NEW),
                          'ctrl_interface=/run/wpa\nupdate_config=0\nnetwork={\n\tssid=4f6c64\n\tkey_mgmt=NONE\n}\n'
-                         'network={\n\tssid=4e6577\n\tpsk=%s\n}\n' % ('ab' * 32))
+                         'network={\n\tssid=4e6577\n\tscan_ssid=1\n\tpsk=%s\n}\n' % ('ab' * 32))
 
     def test_indented_braces(self):
         # An indented closing brace still closes its block: the next block is not swallowed with it.
@@ -1209,20 +1269,20 @@ class MergeWifi(unittest.TestCase):
                     'network={\n\tssid="Other"\n\tpsk="y"\n  }\n')
         self.assertEqual(inst.merge_wifi(existing, *self.NEW),
                          'ctrl_interface=/run/wpa\nnetwork={\n\tssid="Other"\n\tpsk="y"\n  }\n'
-                         'network={\n\tssid=4e6577\n\tpsk=%s\n}\n' % ('ab' * 32))
+                         'network={\n\tssid=4e6577\n\tscan_ssid=1\n\tpsk=%s\n}\n' % ('ab' * 32))
 
     def test_first_of_two_same_name(self):
         existing = ('# saved by hand\nnetwork={\n\tssid=4e6577\n\tpsk="old"\n}\n'
                     'network={\n\tssid="Next"\n\tkey_mgmt=NONE\n}\n')
         self.assertEqual(inst.merge_wifi(existing, *self.NEW),
                          '# saved by hand\nnetwork={\n\tssid="Next"\n\tkey_mgmt=NONE\n}\n'
-                         'network={\n\tssid=4e6577\n\tpsk=%s\n}\n' % ('ab' * 32))
+                         'network={\n\tssid=4e6577\n\tscan_ssid=1\n\tpsk=%s\n}\n' % ('ab' * 32))
 
     def test_p_ssid(self):
         for ssid in ('P"New"', 'P"N\\x65w"', 'P"\\x4e\\x65\\x77"'):
             existing = 'update_config=0\nnetwork={\n\tssid=%s\n\tpsk="old"\n}\n' % ssid
             self.assertEqual(inst.merge_wifi(existing, *self.NEW), 'update_config=0\n'
-                             'network={\n\tssid=4e6577\n\tpsk=%s\n}\n' % ('ab' * 32), ssid)
+                             'network={\n\tssid=4e6577\n\tscan_ssid=1\n\tpsk=%s\n}\n' % ('ab' * 32), ssid)
         self.assertEqual(inst.wifi_ssid_hex(['\tssid=P"a\\tb\\\\"']), b'a\tb\\'.hex())
         self.assertEqual(inst.wifi_ssid_hex(['\tssid="a"b"']), b'a"b'.hex())
 
@@ -1258,6 +1318,117 @@ class RealStockBoot(unittest.TestCase):
                     self.assertEqual(blob, f.read(), 'table B as the mainline blob')
             filled = inst.fill_slot(techo5_boot(), blob)
             self.assertEqual(inst.read_slot(filled), blob)
+
+
+
+class LKLogo(unittest.TestCase):
+    """put_logo on a made-up LK: the shipped slot is checked by its own sha, so these use a synthetic
+    LK and logo of the real sizes, with the module's hashes pointed at them."""
+
+    class FakeLK:
+        def __init__(self, lk, logo_path, flip=False, dd_fails=False, link=False):
+            self.lk = bytearray(lk)
+            self.files = {}
+            self.flip = flip            # the flash reads back one byte wrong after the logo write
+            self.dd_fails = dd_fails
+            self.link = link
+            self.writes = 0
+
+        def sh(self, cmd):
+            d = inst.dev(inst.LK)
+            if cmd.startswith('[ -b %s ]' % d):
+                return '' if self.link else 'yes'
+            if 'drop_caches' in cmd and 'sha256sum %s' % d in cmd:
+                return hashlib.sha256(bytes(self.lk)).hexdigest() + '  ' + d
+            m = re.match(r'sha256sum (\S+)$', cmd)
+            if m:
+                return hashlib.sha256(self.files[m.group(1)]).hexdigest() + '  ' + m.group(1)
+            m = re.match(r'dd if=(\S+) of=%s bs=1 seek=(\d+) count=(\d+) && echo (\S+)' % re.escape(d), cmd)
+            assert 'conv=' not in cmd, 'TWRP dd refuses conv=: %r' % cmd
+            if m:
+                if self.dd_fails:
+                    return 'dd: write error'
+                src, at, n = self.files[m.group(1)], int(m.group(2)), int(m.group(3))
+                self.lk[at:at + n] = src[:n]
+                if self.flip:
+                    self.lk[at] ^= 1
+                self.writes += 1
+                return m.group(4)
+            m = re.match(r'dd if=(\S+) of=%s bs=4096' % re.escape(d), cmd)
+            if m:
+                self.lk[:] = self.files[m.group(1)]
+                self.writes += 1
+                return ''
+            if cmd.startswith('rm -f'):
+                return ''
+            raise AssertionError('unexpected command: ' + cmd)
+
+        def push(self, local, remote, tries=4, ready=None):
+            with open(local, 'rb') as f:
+                self.files[remote] = f.read()
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.tmp)
+        rnd = bytes((i * 7 + 3) & 0xFF for i in range(inst.LK_SIZE))
+        logo = bytes((i * 13 + 5) & 0xFF for i in range(inst.LK_LOGO_SIZE))
+        at = inst.LK_LOGO_AT
+        self.stock = rnd
+        self.patched = rnd[:at] + logo + rnd[at + len(logo):]
+        logo_path = os.path.join(self.tmp, 'logo.bin')
+        with open(logo_path, 'wb') as f:
+            f.write(logo)
+        self.folder = os.path.join(self.tmp, 'partitions')
+        os.makedirs(self.folder)
+        with open(os.path.join(self.folder, 'p%d-lk.img' % inst.LK), 'wb') as f:
+            f.write(rnd)
+        self.logo_path = logo_path
+        for name in ('LK_LOGO_FILE', 'LK_LOGO_SHA', 'LK_STOCK', 'LK_TECHO5'):
+            self.addCleanup(setattr, inst, name, getattr(inst, name))
+        inst.LK_LOGO_FILE = logo_path
+        inst.LK_LOGO_SHA = hashlib.sha256(logo).hexdigest()
+        inst.LK_STOCK = hashlib.sha256(self.stock).hexdigest()
+        inst.LK_TECHO5 = hashlib.sha256(self.patched).hexdigest()
+
+    def test_shipped_slot_is_known(self):
+        with open(os.path.join(HERE, 'boot-logo', 'athena-wordmark.bin'), 'rb') as f:
+            b = f.read()
+        self.assertEqual(len(b), 6105)
+        self.assertEqual(hashlib.sha256(b).hexdigest(), '75673b918796eed183860bc275479e5efc82690fc69904c3644c3e4b649ac6b6')
+
+    def test_stock_is_written_and_read_back(self):
+        u = self.FakeLK(self.stock, self.logo_path)
+        self.assertIn('written into lk', inst.put_logo(u, self.folder))
+        self.assertEqual(bytes(u.lk), self.patched)
+        self.assertEqual(u.writes, 1)
+
+    def test_already_patched_writes_nothing(self):
+        u = self.FakeLK(self.patched, self.logo_path)
+        self.assertEqual(inst.put_logo(u, self.folder), 'the TECHO5 boot logo is already there')
+        self.assertEqual(u.writes, 0)
+
+    def test_unknown_lk_keeps_amazons(self):
+        other = bytearray(self.stock)
+        other[100] ^= 0xFF
+        u = self.FakeLK(other, self.logo_path)
+        self.assertIn("kept Amazon's", inst.put_logo(u, self.folder))
+        self.assertEqual(u.writes, 0)
+        self.assertEqual(bytes(u.lk), bytes(other))
+
+    def test_by_name_link_is_refused(self):
+        u = self.FakeLK(self.stock, self.logo_path, link=True)
+        self.assertIn('not a block device', inst.put_logo(u, self.folder))
+        self.assertEqual(u.writes, 0)
+
+    def test_wrong_readback_puts_the_saved_lk_back(self):
+        u = self.FakeLK(self.stock, self.logo_path, flip=True)
+        self.assertIn('saved lk was put back', inst.put_logo(u, self.folder))
+        self.assertEqual(bytes(u.lk), self.stock)
+
+    def test_failed_dd_leaves_lk_alone(self):
+        u = self.FakeLK(self.stock, self.logo_path, dd_fails=True)
+        self.assertIn('writing the logo failed', inst.put_logo(u, self.folder))
+        self.assertEqual(bytes(u.lk), self.stock)
 
 
 if __name__ == '__main__':

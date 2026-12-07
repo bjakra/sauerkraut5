@@ -70,7 +70,7 @@ Kernel/initramfs updates are separate: they are a `fastboot flash boot`
 Inputs (kept out of the repo, in `inputs/` or `$TECHO5_INPUTS`; [docs/building.md](../../docs/building.md) says where each comes from):
 
 - `boot-lineage-18.1-20260904-cronos.img` — LineageOS boot image (kernel + header)
-- `alpine-minirootfs-3.24.2-armv7.tar.gz`, `busybox.static` (from `busybox-static-1.37.0-r31.apk`)
+- `alpine-minirootfs-3.24.2-armv7.tar.gz`, `busybox.static` (from `busybox-static-1.37.0-r32.apk`)
 - `apks/`, `apks312/` — the packages in `packages.txt` (initramfs) and the
   wpa_supplicant 2.9 set (both)
 - no vendor tree: images don't carry LineageOS's drivers and firmware. Each unit keeps its own in the
@@ -236,7 +236,7 @@ the ESPHome camera entity Home Assistant creates on its own, plus `http://<devic
 and `/camera.mjpeg` while Camera web access is on (with the camera stream's login, or a browser the
 setup page has let in; the green dot shows while either is read). `/screen.png[?sheet=<category>&list=<row>&theme=<name>]` on the
 same port, while Screen web access is on, is a screenshot of the panel, for checking layouts from a
-PC; the parameters that put a page up first work the screen rather than read it, so they need a
+PC: it needs the key the setup page shows (`?key=`), or a browser the setup page has let in; the parameters that put a page up first work the screen rather than read it, so they need a
 browser the setup page has let in. With both off the port is closed.
 
 ## Updates on the slots

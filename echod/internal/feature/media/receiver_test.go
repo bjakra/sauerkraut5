@@ -738,3 +738,70 @@ func TestALateAnswerIsNotALaterPausesAnswer(t *testing.T) {
 	snd.answer()
 	waitUntil(t, "the second pause to be taken", func() bool { return !taken().IsZero() })
 }
+
+// A receiver that takes a skip itself (ReceiverSkip: DLNA's renderer) is asked for a next or a previous
+// while it says somebody hears it, and SkipReaches says so; with nobody listening it is not asked, and
+// a skip finds nothing to reach, as for any other received track.
+func TestAReceiverTakesItsOwnSkipWhileHeard(t *testing.T) {
+	const name = "DLNA (takes its own skip)"
+	var heard atomic.Bool
+	asked := make(chan Transport, 4)
+	ReceiverSkip(name, heard.Load, func(tr Transport) { asked <- tr })
+	t.Cleanup(func() { receiverSkips.Delete(name) })
+	p, _ := receivedPlayer(name)
+
+	if p.SkipReaches() {
+		t.Error("a skip reaches with nobody listening")
+	}
+	p.Transport(TransportNext)
+	select {
+	case tr := <-asked:
+		t.Fatalf("asked %v with nobody listening", tr)
+	default:
+	}
+
+	heard.Store(true)
+	if !p.SkipReaches() {
+		t.Error("a skip does not reach with somebody listening")
+	}
+	p.Transport(TransportNext)
+	p.Transport(TransportPrevious)
+	for _, want := range []Transport{TransportNext, TransportPrevious} {
+		select {
+		case tr := <-asked:
+			if tr != want {
+				t.Fatalf("asked %v, want %v", tr, want)
+			}
+		default:
+			t.Fatalf("not asked for %v", want)
+		}
+	}
+	if p.Receiving() != name {
+		t.Error("a skip passed on ended the track here")
+	}
+}
+
+// Home Assistant skips through the Next track and Previous track buttons: a press reaches the sender
+// as the next song word's skip does, and a press with nowhere to go changes nothing.
+func TestTheSkipButtonsReachTheSender(t *testing.T) {
+	const name = "Bluetooth: a phone (skip buttons)"
+	snd := newSender(t, name, true)
+	p, _ := receivedPlayer(name)
+	p.buildSkipButtons()
+
+	p.nextTrack.OnPress()
+	if got := snd.next(t); got != TransportNext {
+		t.Fatalf("Next track asked %v, want a next", got)
+	}
+	p.previousTrack.OnPress()
+	if got := snd.next(t); got != TransportPrevious {
+		t.Fatalf("Previous track asked %v, want a previous", got)
+	}
+
+	q, s := receivedPlayer("Bluetooth (skip buttons, no way back)")
+	q.buildSkipButtons()
+	q.nextTrack.OnPress()
+	if playing, _ := s.Playing(); !playing || q.Receiving() == "" {
+		t.Error("Next track with nowhere to go changed the track")
+	}
+}

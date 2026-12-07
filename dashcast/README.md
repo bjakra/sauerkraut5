@@ -37,7 +37,7 @@ loaded: nothing is sent while nothing changes.
 ## Pointing a device at it
 
 Tell the device where the server is and what its key is, either on the device's **setup page**
-(**Connections** tab, **Dashboard server**), or with the action **ESPHome: `<device>`_dashboard_server**.
+(**Screen** tab, **Dashboard server**), or with the action **ESPHome: `<device>`_dashboard_server**.
 
 Then, on the device's page in Home Assistant (**Settings → Devices & services → Devices →** the
 device, **Configuration** card):
@@ -49,6 +49,16 @@ device, **Configuration** card):
 
 On an Echo Show, swipe in from the left edge of the clock to open it; on the Spot, pick Dashboard
 in the ring menu. More in [docs/dashboards.md](../docs/dashboards.md).
+
+Tapping a text field on the page brings up the Show's own keyboard: dashcast tells the device when a
+field gets focus, and types what comes back into it as a keyboard would. It needs the device's
+firmware from the same release or newer; an older one shows no keyboard and is otherwise unchanged.
+A password field's text is never sent to the device.
+
+dashcast tells each device every few seconds that it is still there. A device that then hears nothing
+for about fifteen seconds takes the connection for lost, says so over the last picture ("NOT LIVE") and
+connects again, rather than leaving a picture up that no longer answers a touch. A device or a dashcast
+from before this is unchanged: neither waits on the other.
 
 ## Security
 
@@ -123,3 +133,12 @@ How they're kept apart:
 | `LISTEN`       | `:9555`          | where devices connect                                   |
 | `CHROME`       | found for itself | the browser to run                                      |
 | `DASHCAST_PAGES` |                | web pages a device may be shown ([Web pages](#web-pages)) |
+| `DASHCAST_WARM_FOR` | `5m`        | how long a screen's dashboard is kept ready after the screen goes away, as a time like `30m` or `12h` |
+| `DASHCAST_WARM_COUNT` | `4`       | how many of those are kept at once, 1 to 16; the oldest is closed to make room |
+
+A screen that turns off, or a device that restarts, leaves its dashboard's tab parked: frozen, not
+closed. A screen that comes back within `DASHCAST_WARM_FOR` picks its dashboard up at once; after
+that, the dashboard loads again, Home Assistant's logo first. With screens that turn off for hours
+when nobody is near, set it to `12h` or so. Each parked tab keeps its memory, about 150 to 250 MB
+for a dashboard, so keep `DASHCAST_WARM_COUNT` to the number of screens. A value dashcast can't use
+is logged and the default kept.

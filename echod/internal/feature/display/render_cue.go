@@ -7,8 +7,10 @@ import (
 	"image/color"
 	"image/draw"
 	"math"
+	"slices"
 
 	"github.com/HuskerMinion/techo5/echod/internal/feature/phone"
+	"github.com/HuskerMinion/techo5/echod/pkg/addonapi"
 )
 
 // The Show's cue (turn_cue.go): a band of the accent color along the top of the screen, with a
@@ -49,16 +51,50 @@ func cueOver(s scene) (light, words bool) {
 
 // turnCue draws a cue turn over whatever the frame turned out to be.
 func (r *renderer) turnCue(s scene) {
-	if rainbowHere(s) {
+	rainbow := rainbowHere(s)
+	if rainbow {
 		r.rainbowTurn(s)
-		return
+		if s.failed == "" {
+			return
+		}
+		// Rainbow's card is for a turn it has been showing: a failure's line is the plain captions',
+		// over it.
 	}
 	light, words := cueOver(s)
-	if light && cueLit(s.cue) {
+	over := r.packOverView() // an add-on's pictures over the page (render_pack_over.go)
+	wordsNone := over != nil && over.pack.WordsNone()
+	packCaptions := over != nil && turnPageStyles[turnOverBase(over.pack.Over)]
+	if over != nil && light && !rainbow {
+		// Under the captions, which are drawn after them: words are never behind a picture.
+		hasStrip := words && (s.failed != "" || !wordsNone || (packCaptions && turnPackHeading(&over.pack, s.cue) != ""))
+		r.packOverCue(s, over, hasStrip)
+	}
+	if light && cueLit(s.cue) && !rainbow {
+		// The device's own light that it is listening, always, and over an add-on's pictures, so no
+		// look (over the page alone, or placed over the light) can hide that the microphones are open.
 		r.cueLight(s)
 	}
-	if text := cueWords(s.cue, s.heard, s.reply); words && text != "" {
-		r.captions(s, text)
+	if line := failedLine(s.failed); line != "" {
+		// A request that failed: why, in the captions' place and in the accent (turn_failed.go).
+		if words {
+			r.captions(s, line, amber)
+		}
+		return
+	}
+	if wordsNone {
+		if packCaptions && words && turnPackHeading(&over.pack, s.cue) != "" {
+			r.captionsPack(s, over, "", false)
+		}
+		return
+	}
+	text := cueWords(s.cue, s.heard, s.reply)
+	isReply := s.reply != "" && (s.cue == "replying" || s.cue == "lingering")
+	if packCaptions && hasTurn2Style(over.pack) && words && (text != "" || turnPackHeading(&over.pack, s.cue) != "") {
+		r.captionsPack(s, over, text, isReply)
+		return
+	}
+	if words && text != "" {
+		r.captions(s, text, cream)
 	}
 }
 
@@ -116,9 +152,15 @@ func (r *renderer) cueLight(s scene) {
 	default:
 		draw.Draw(r.dst, band, image.NewUniform(c), image.Point{}, draw.Src)
 	}
-	// The header's "microphone off" pill goes back over the band: it says more than the band does.
-	if s.muted && !s.redClockFace() {
+	// The header's pill goes back over the band: it says more than the band does. Muted, it is in the
+	// middle where the device draws no microphone tab; with only a lost link to say, it hangs below the
+	// tab, since a turn started then is about to fail for want of what the pill names.
+	switch {
+	case s.redClockFace():
+	case s.micOffSaid():
 		r.header(s)
+	case s.linkDown != linkUp:
+		r.headerAt(s, band.Max.Y+r.s(36)+r.s(8))
 	}
 }
 
@@ -139,8 +181,9 @@ func (r *renderer) cueMic(c color.RGBA, band image.Rectangle) {
 // captions lays text over the foot of the page on a shaded strip, light on dark whatever the theme,
 // as words over a photo are; red over the night clock. Above the controls along the foot when the page
 // has them (footAt). A longer answer is cut after captionLines lines,
-// the last ending in an ellipsis, and a word too long for a line is cut the same way.
-func (r *renderer) captions(s scene, text string) {
+// the last ending in an ellipsis, and a word too long for a line is cut the same way. ink is the words'
+// color by day.
+func (r *renderer) captions(s scene, text string, ink color.RGBA) {
 	width := r.w - 2*r.margin
 	lines := r.wrap(r.small, text, width)
 	if len(lines) > captionLines {
@@ -165,11 +208,129 @@ func (r *renderer) captions(s scene, text string) {
 	draw.Draw(r.dst, strip, image.NewUniform(under), image.Point{}, draw.Over)
 	r.setCaptionsAt(strip)
 	onPhoto(func() {
-		c := cueColor(s, cream)
+		rtl := isRTLText(text)
+		c := cueColor(s, ink)
 		y := top + r.s(36)
 		for _, l := range lines {
-			r.text(r.small, l, r.margin, y, c)
+			r.text(r.small, l, r.lineStartXDir(r.small, l, rtl), y, c)
 			y += lineH
+		}
+	})
+}
+
+// captionsPack draws captions styled by a turn2 pack laid over Cue and captions: its heading, font,
+// weight, color and letter spacing, dimming at night as captions do.
+func (r *renderer) captionsPack(s scene, v *turnPackView, text string, isReply bool) {
+	p := &v.pack
+	width := r.w - 2*r.margin
+	faces := turnPackFaces(r.faceKey(), p, r.s(34), r.s(42))
+	face := r.small
+	if faces.small != nil {
+		face = faces.small
+	}
+	headFace := r.small
+	if faces.head != nil {
+		headFace = faces.head
+	}
+	spacing := 0
+	if p.Words != nil && !p.Words.None && p.Words.LetterSpacing > 0 {
+		spacing = r.s(p.Words.LetterSpacing)
+	}
+	heading := turnPackHeading(p, s.cue)
+	headBelow := p.Heading != nil && p.Heading.PositionOr() == addonapi.TurnHeadingBelow
+	if heading != "" {
+		heading = r.clipToSpaced(headFace, heading, width, 0)
+	}
+
+	var lines []string
+	if text != "" {
+		maxLines := captionLines
+		if heading != "" && maxLines > 1 {
+			maxLines--
+		}
+		lines = r.wrapSpaced(face, text, width, spacing)
+		if len(lines) > maxLines {
+			lines = slices.Clone(lines[:maxLines])
+			lines[maxLines-1] = r.clipToSpaced(face, lines[maxLines-1]+"…", width, spacing)
+		}
+		var clipped []string
+		for i, l := range lines {
+			c := r.clipToSpaced(face, l, width, spacing)
+			if c != l {
+				if clipped == nil {
+					clipped = slices.Clone(lines)
+				}
+				clipped[i] = c
+			}
+		}
+		if clipped != nil {
+			lines = clipped
+		}
+	}
+	totalLines := len(lines)
+	if heading != "" {
+		totalLines++
+	}
+	if totalLines == 0 {
+		return
+	}
+	lineH := r.s(42)
+	bottom := r.h
+	if r.footAt > 0 {
+		bottom = r.footAt
+	}
+	top := bottom - totalLines*lineH - r.s(16)
+	strip := image.Rect(0, top, r.w, bottom)
+	under := shade
+	if s.redClockFace() {
+		under = color.RGBA{0, 0, 0, 0xe0}
+	}
+	draw.Draw(r.dst, strip, image.NewUniform(under), image.Point{}, draw.Over)
+	r.setCaptionsAt(strip)
+
+	night := s.redClockFace() || nightNow(s.now)
+	onPhoto(func() {
+		var ink color.Color = cream
+		headCol := amber
+		if night {
+			ink, headCol = nightRed, nightRed
+		}
+		if p.Words != nil && !p.Words.None {
+			hex := p.Words.HeardColor
+			if isReply {
+				hex = p.Words.ReplyColor
+			}
+			if _, _, _, ok := addonapi.ParseHexColor(hex); ok {
+				ink = chosenColor(turnPackColor(hex, cream, night))
+			}
+		}
+		rtl := isRTLText(text)
+		headRTL := isRTLText(heading)
+		y := top + r.s(36)
+		drawHeading := func() {
+			if heading == "" {
+				return
+			}
+			r.text(headFace, heading, r.lineStartXDir(headFace, heading, headRTL), y, headCol)
+			y += lineH
+		}
+		if !headBelow {
+			drawHeading()
+		}
+		for _, l := range lines {
+			x := r.margin
+			if rtl {
+				if sp := lineSpacing(l, spacing); sp > 0 {
+					x = r.w - r.margin - r.widthSpaced(face, l, sp)
+				} else {
+					x = r.lineStartXDir(face, l, true)
+				}
+			}
+			r.textSpaced(face, l, x, y, ink, spacing)
+			y += lineH
+		}
+		if headBelow {
+			drawHeading()
 		}
 	})
 }

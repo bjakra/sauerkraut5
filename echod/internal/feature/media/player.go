@@ -24,6 +24,7 @@ import (
 	"github.com/HuskerMinion/techo5/echod/internal/hardware/buttons"
 	"github.com/HuskerMinion/techo5/echod/internal/hardware/led"
 	"github.com/HuskerMinion/techo5/echod/internal/hardware/speaker"
+	"github.com/HuskerMinion/techo5/echod/internal/layout"
 	"github.com/HuskerMinion/techo5/echod/internal/lib/asp"
 	"github.com/HuskerMinion/techo5/echod/internal/lib/hook"
 	"github.com/HuskerMinion/techo5/echod/internal/lib/noise"
@@ -57,9 +58,14 @@ const (
 
 type Player struct {
 	mp     *esphome.MediaPlayer
+	vol    *esphome.Number
 	jack   *esphome.BinarySensor
 	output *esphome.Select
 	stream *Stream
+
+	// nextTrack and previousTrack are a skip from Home Assistant, which has no media command for one
+	// (skip_buttons.go).
+	nextTrack, previousTrack *esphome.Button
 
 	// resampling is how voice is stretched to the playback rate. A reply arrives at the pipeline's
 	// rate and the speaker runs at the codec's, so something has to bridge them and which filter does
@@ -98,6 +104,9 @@ type Player struct {
 	// top is the Louder top volume switch (speaker.Player.SetLouderTop, #304), nil where no tuning
 	// this build plays has a lift for it.
 	top *esphome.Switch
+	// jackSleep is the Headphone jack sleeps when idle switch (speaker.Player.SetJackSleep, #537), nil
+	// where the build has no jack.
+	jackSleep *esphome.Switch
 
 	// sleep stops what is playing after a while, the way a clock radio does.
 	sleep *sleeper
@@ -160,6 +169,16 @@ type Player struct {
 	// play has come since.
 	stoppedAt atomic.Uint64
 
+	// stops counts definite stops of the music in this room (StopCount): the Stop buttons, Home
+	// Assistant's stop, and a server that has stayed stopped. Unlike stoppedAt a play does not move
+	// it, and neither does a gap while a track is switched.
+	stops atomic.Uint64
+
+	// settleGen counts the plays asked for here (a play or toggle, anything that starts a track), so a
+	// server's "stopped" that is still settling (RemoteState) is not counted once somebody has since
+	// asked for music: the server may be slow to say "playing".
+	settleGen atomic.Uint64
+
 	// toSender carries what is passed on to a received track's sender, one at a time and in order: a
 	// pause and the play straight after it must reach the phone that way round (tellSender). Only the
 	// latest play or pause, and the latest skip, wait behind the one under way (senderQueue).
@@ -170,6 +189,9 @@ type Player struct {
 	step atomic.Int32
 	// muted is Home Assistant's mute: the speaker is silent whatever the level.
 	muted atomic.Bool
+	// alarmStep is the level the speaker is held at for an alarm's music (HoldVolume), plus one; 0
+	// for none.
+	alarmStep atomic.Int32
 	// nightMu keeps one night volume change at a time (night.go).
 	nightMu sync.Mutex
 
@@ -217,11 +239,22 @@ type Player struct {
 	// that ends by itself has been dropped and one that was stopped was stopped by somebody.
 	OnEnd hook.Hook[string]
 
+	// OnUnplayable fires with the URL of a stream Play started that the device cannot decode, when
+	// there is no music library set up to hand it to and nothing else was asked for since. Such a
+	// stream does not fire OnEnd, so without this the radio would go quiet with nothing said (#649).
+	OnUnplayable hook.Hook[string]
+
 	// OnNowPlaying fires whenever what the room is playing, or the name of it, may have changed: a track
 	// starting, pausing or ending, a receiver's or a remote's song, a held track let go. It says only
 	// that something may have, not what, and fires for much that changes nothing - an announcement too
 	// - so a listener works out for itself whether anything did, on the far side of a channel.
 	OnNowPlaying hook.Hook[struct{}]
+
+	// OnNamedEnd fires once for each track started with a title (PlayNamed, and a named play_media)
+	// when it stops being the one loaded, saying how: what a program that started its own track (an
+	// add-on) is told about it, without being told what came next. Listeners must not block, and must not
+	// call back into the player: it runs on whatever stopped or replaced the track.
+	OnNamedEnd hook.Hook[NamedEnd]
 
 	// OnReceiverPlays fires with a received track's name when its sender, having paused on its own,
 	// is heard playing again without saying so (senderPlaysAgain). Listeners must not block: it runs
@@ -255,6 +288,14 @@ func build() *Player {
 				esphome.MediaPlayerFeatureAnnounce,
 			SupportsPause:    true,
 			SupportedFormats: Formats,
+		},
+		// Master volume as a number slider on the main device's Controls card: Home Assistant hides a
+		// media_player's volume slider while it is idle, whereas this slider is always reachable and stays
+		// in step with buttons, swipes, Night volume and every media source.
+		vol: &esphome.Number{
+			Base: esphome.Base{ObjectID: "volume", Name: "Volume", Icon: "mdi:volume-high"},
+			Min:  0, Max: VolumeSteps, Step: 1,
+			Mode: esphome.NumberSlider,
 		},
 		jack: &esphome.BinarySensor{
 			Base: esphome.Base{
@@ -395,6 +436,14 @@ func build() *Player {
 		}
 		p.top.OnCommand = p.SetLouderTop
 	}
+	if speaker.JackSleepPossible() {
+		p.jackSleep = &esphome.Switch{
+			Base: esphome.Base{ObjectID: "headphone_jack_sleep", Name: "Headphone jack sleeps when idle",
+				Icon: "mdi:power-sleep", Category: esphome.CategoryConfig,
+				DeviceID: component.DevicePlayback},
+		}
+		p.jackSleep.OnCommand = p.SetJackSleep
+	}
 
 	// The player itself stays on the device: it is what people reach for. These are how it behaves.
 	bases := []*esphome.Base{&p.resampling.Base, &p.onTurn.Base, &p.duck.Base, &p.jack.Base, &p.asp.Base,
@@ -410,6 +459,7 @@ func build() *Player {
 	}
 
 	p.mp.OnCommand = p.command
+	p.vol.OnCommand = func(v float32) { p.Set(int(math.Round(float64(v)))) }
 	p.output.OnCommand = func(v string) {
 		var mode config.OutputMode
 
@@ -524,7 +574,8 @@ func build() *Player {
 	}
 	p.stream = NewStream(speaker.Sound(), speaker.Get(), p.refresh, p.OnEnd.Emit)
 	p.stream.senderPlays = p.senderPlaysAgain
-	p.stream.handOff = handOff
+	p.stream.namedEnd = func(t *Title, how End) { p.OnNamedEnd.Emit(NamedEnd{Title: t, How: how}) }
+	p.stream.handOff = p.handOff
 
 	// Volume acts on every tap and on every repeat, so a held button ramps.
 	buttons.Get().Events.Listen(func(e buttons.Event) {
@@ -545,6 +596,18 @@ func build() *Player {
 				return
 			}
 		}
+		if e.Kind == buttons.Repeat {
+			// Both volume keys held together (to end an add-on's screen hold, or on a reset) would otherwise
+			// fight each other five times a second.
+			up, _ := buttons.Get().Pressed(buttons.VolumeUp)
+			down, _ := buttons.Get().Pressed(buttons.VolumeDown)
+			if up && down {
+				return
+			}
+		}
+		if endRepeat(e, p.Volume()) {
+			return
+		}
 		switch e.Name {
 		case buttons.VolumeUp:
 			p.Adjust(1)
@@ -561,7 +624,18 @@ func build() *Player {
 	for _, sel := range p.layers {
 		sel.Set(noiseOff)
 	}
+	// What the player asks Home Assistant to convert to changes only while nothing is connected
+	// (component.Between): the setup page reconnects when a reply player is chosen or cleared.
+	component.Between.Listen(func(struct{}) { p.describeFormats(config.Get()) })
+	p.buildSkipButtons()
 	return p
+}
+
+// describeFormats puts on the player the formats for where replies play now (FormatsFor). A device
+// that cannot hear has no replies to send anywhere, and keeps its own. Only where no connection can
+// be reading them: Restore, before anything serves, and component.Between.
+func (p *Player) describeFormats(c config.Config) {
+	p.mp.SupportedFormats = FormatsFor(layout.HasMicrophone() && c.Brain.RepliesElsewhere())
 }
 
 func (p *Player) Name() string { return "media player" }
@@ -601,6 +675,26 @@ func (p *Player) SetLouderTop(on bool) {
 	slog.Info("setting changed", "setting", p.top.ObjectID, "using", on)
 }
 
+// SetJackSleep turns the headphone jack's idle sleep on or off, from Home Assistant or the setup page.
+func (p *Player) SetJackSleep(on bool) {
+	if p.jackSleep == nil {
+		return
+	}
+	if err := config.Set().Speaker().JackSleep(on); err != nil {
+		slog.Error("saving a setting failed", "setting", p.jackSleep.ObjectID, "err", err)
+		return
+	}
+	speaker.Get().SetJackSleep(on)
+	p.jackSleep.Set(on)
+	slog.Info("setting changed", "setting", p.jackSleep.ObjectID, "using", on)
+}
+
+// JackSleepAvailable is whether the headphone jack sleep switch is put up on this build.
+func (p *Player) JackSleepAvailable() bool { return p.jackSleep != nil }
+
+// JackSleep is whether the headphone jack sleeps when idle.
+func (p *Player) JackSleep() bool { return p.jackSleep != nil && p.jackSleep.Get() }
+
 // LouderTopAvailable is whether the Louder top volume switch is put up on this build.
 func (p *Player) LouderTopAvailable() bool { return p.top != nil }
 
@@ -618,12 +712,16 @@ func (p *Player) SetLouderSpeech(on bool) {
 }
 
 func (p *Player) Entities() []esphome.Entity {
-	out := []esphome.Entity{p.mp, p.jack, p.resampling, p.onTurn, p.duck, p.asp, p.bass, p.treble,
-		p.quiet, p.night, p.voiceVol, p.callVol, p.nearMiss, p.haSounds, p.louder, p.clearer, p.sleep.sel}
+	out := []esphome.Entity{p.mp, p.vol, p.jack, p.resampling, p.onTurn, p.duck, p.asp, p.bass, p.treble,
+		p.quiet, p.night, p.voiceVol, p.callVol, p.nearMiss, p.haSounds, p.louder, p.clearer, p.sleep.sel,
+		p.nextTrack, p.previousTrack}
 	// Asked as the entities are listed (once, as the API starts): the mixer if it opens by then,
 	// which leaves out a board that turned out not to have the amplifier, or still may have it.
 	if p.gain != nil && (speaker.GainAvailable() || speaker.GainPossible()) {
 		out = append(out, p.gain)
+	}
+	if p.jackSleep != nil {
+		out = append(out, p.jackSleep)
 	}
 	if p.top != nil {
 		out = append(out, p.top)
@@ -701,6 +799,7 @@ func (p *Player) applyOutputMode(mode config.OutputMode) {
 // Restore puts the volume back where it was, without flashing the arc: nothing happened, the device
 // is starting where it left off.
 func (p *Player) Restore(c config.Config) {
+	p.describeFormats(c)
 	p.applyOutputMode(c.Speaker.OutputMode)
 	if speaker.HasJack {
 		slog.Info("restored", "what", p.output.ObjectID, "using", p.output.Get())
@@ -725,6 +824,11 @@ func (p *Player) Restore(c config.Config) {
 		p.top.Set(c.Speaker.LouderTop)
 		speaker.Get().SetLouderTop(c.Speaker.LouderTop)
 		slog.Info("restored", "what", p.top.ObjectID, "using", c.Speaker.LouderTop)
+	}
+	if p.jackSleep != nil {
+		p.jackSleep.Set(c.Speaker.JackSleep)
+		speaker.Get().SetJackSleep(c.Speaker.JackSleep)
+		slog.Info("restored", "what", p.jackSleep.ObjectID, "using", c.Speaker.JackSleep)
 	}
 
 	p.duck.Set(float32(c.Media.DuckDB))
@@ -852,23 +956,28 @@ func (p *Player) command(c esphome.MediaCommand) {
 	case esphome.MediaPlayerUnmute:
 		p.Mute(false)
 	case esphome.MediaPlayerStop:
-		// Stop is what people say to a speaker to make it quiet, and what Home Assistant sends for it:
-		// kept as a pause, so the screen still shows what was playing and play picks it up again. A
-		// track left stopped that long is really over. A track somebody else is playing is theirs to
-		// stop, so the remote is asked to pause it instead.
+		// A remote's track (Music Assistant over Sendspin), or one already held for it, is paused rather
+		// than dropped so the server keeps its queue and play picks it up again. Everything else - a
+		// station, a stream Home Assistant sent with play_media, or a received track - ends back to idle,
+		// just like Done on the screen (#847).
 		//
-		// With nothing of its own playing or paused there is nothing to keep, and it is a stop like one
-		// here: what would start something again in a moment (a dropped station's put-back) is told.
-		if playing, paused := p.stream.Playing(); !playing && !paused {
-			p.OnStop.Emit(struct{}{})
+		// Counted (StopCount) only when there was music to stop: a stop sent to a room with nothing
+		// playing, as an automation stopping every speaker does, is not somebody stopping the music a page
+		// is waiting for.
+		if p.somethingToStop() {
+			p.stops.Add(1)
 		}
-		p.fromHA(TransportPause)
-		n := p.stoppedAt.Add(1)
-		time.AfterFunc(stoppedFor, func() {
-			if _, paused := p.stream.Playing(); paused && p.stoppedAt.Load() == n {
-				p.stream.Stop()
-			}
-		})
+		if _, _, _, held := p.Held(); p.remoteIsTheTrack() || held {
+			p.fromHA(TransportPause)
+			n := p.stoppedAt.Add(1)
+			time.AfterFunc(stoppedFor, func() {
+				if _, paused := p.stream.Playing(); paused && p.stoppedAt.Load() == n {
+					p.stream.Stop()
+				}
+			})
+			break
+		}
+		p.Stop()
 	case esphome.MediaPlayerPause:
 		p.fromHA(TransportPause)
 	case esphome.MediaPlayerPlay:
@@ -879,17 +988,12 @@ func (p *Player) command(c esphome.MediaCommand) {
 }
 
 // announce plays a url over whatever is going on, which is what Home Assistant means by one: a
-// doorbell or a spoken alert, not a track.
+// doorbell or a spoken alert, not a track. It plays as it arrives (#559), at the level it arrives at:
+// a chime is not speech, and nothing here has ever made one louder.
 func (p *Player) announce(url string) {
 	p.Sounding(true)
 	claim := speaker.Sound().ClaimSpeech("announce", func(ctx context.Context, spk *speaker.Player) error {
-		samples, err := Fetch(ctx, url)
-		if err != nil {
-			return err
-		}
-		spk.PlayVoice(samples)
-		spk.PlayVoice(make([]int16, speaker.VoiceRate*Tail/1000))
-		return nil
+		return PlaySpeech(ctx, url, &SpeechStream{Buffer: AnnounceBuffer}, spk)
 	})
 
 	// The claim ends once the audio has been heard, not once it has been queued, so this is where
@@ -898,8 +1002,8 @@ func (p *Player) announce(url string) {
 		<-claim.Done()
 		p.Sounding(false)
 
-		if err := claim.Err(); err != nil {
-			slog.Error("playing the announcement failed", "url", url, "err", err)
+		if err := claim.Err(); err != nil && !errors.Is(err, context.Canceled) {
+			slog.Error("playing the announcement failed", "url", url, "err", err) // a stop is not a failure
 		}
 	})
 }
@@ -912,7 +1016,10 @@ func (p *Player) Sounding(on bool) {
 }
 
 // remoteTrack is a name for what is playing that this player did not choose.
-type remoteTrack struct{ Title, Artist, Album string }
+type remoteTrack struct {
+	Title, Artist, Album string
+	Live                 bool
+}
 
 // Transport is a track's own controls, which belong to whoever is playing it. A stream this player is
 // only carrying is somebody else's — Music Assistant plays it — so these go to the remote rather than
@@ -1025,10 +1132,16 @@ func (p *Player) SkipReaches() bool {
 		return true
 	}
 	from := p.Receiving()
-	return from != "" && receiverControl(from) != nil
+	return from != "" && (receiverControl(from) != nil || receiverSkipReaches(from))
 }
 
 func (p *Player) Transport(t Transport) {
+	if t == TransportStop {
+		p.stops.Add(1)
+	}
+	if t == TransportPlay || t == TransportToggle {
+		p.settleGen.Add(1)
+	}
 	// A remote's track paused from here and since let go: play asks for it back, stop forgets it.
 	if _, _, _, ok := p.Held(); ok {
 		switch t {
@@ -1088,8 +1201,13 @@ func (p *Player) Transport(t Transport) {
 	case TransportNext, TransportPrevious:
 		// A received track's sender has a queue of its own, and one that can be reached is asked to skip
 		// (ReceiverControl). Otherwise there is nothing to skip to: the tracks this player has are its own
-		// stations, and it plays one stream at a time.
+		// stations, and it plays one stream at a time. A receiver that takes the skip itself
+		// (ReceiverSkip: DLNA's renderer, which tells its controllers) is asked while somebody hears it.
 		if from := p.Receiving(); from != "" {
+			if sk, ok := receiverSkipFor(from); ok && sk.reaches() {
+				sk.skip(t)
+				return
+			}
 			p.tellSender(from, t)
 		}
 	}
@@ -1105,8 +1223,18 @@ func (p *Player) Transport(t Transport) {
 func (p *Player) RemoteState(state string) {
 	p.remoteState.Store(state)
 	n := p.remoteGen.Add(1)
+	sg := p.settleGen.Load()
 	if state == "playing" {
 		p.held.Store(heldTrack{})
+	}
+	if state == "stopped" {
+		// Counted as a stop only once it has stayed stopped: a server ends one track and starts the
+		// next in whichever order it likes, and that gap is not somebody stopping the music.
+		time.AfterFunc(stopSettle, func() {
+			if p.remoteGen.Load() == n && p.settleGen.Load() == sg {
+				p.stops.Add(1)
+			}
+		})
 	}
 	if state == "paused" {
 		time.AfterFunc(stoppedFor, func() {
@@ -1118,6 +1246,37 @@ func (p *Player) RemoteState(state string) {
 	}
 	p.refresh()
 }
+
+// stopSettle is how long a server's "stopped" has to stand before it counts as a stop (StopCount): longer
+// than the one to two seconds Music Assistant can take between one stream and the next (#521), well
+// under the hold of a page waiting for music (display's musicPendingFor). A variable for the tests.
+var stopSettle = 4 * time.Second
+
+// SetStopSettle sets stopSettle and answers what it was, for the tests of what waits on a stop.
+func SetStopSettle(d time.Duration) time.Duration {
+	was := stopSettle
+	stopSettle = d
+	return was
+}
+
+// somethingToStop is whether the room's music is playing, paused or held for a play: what a stop ends.
+func (p *Player) somethingToStop() bool {
+	playing, paused := p.ScreenState()
+	return playing || paused
+}
+
+// StopByUser is Stop for somebody stopping the music (the voice assistant, the action button), which
+// counts as a stop (StopCount) as the Stop buttons do. Stop itself does not: DLNA and a replaced track
+// use it too.
+func (p *Player) StopByUser() {
+	// The way the screen's Stop goes (Transport), so a remote carrying the music (Music Assistant over
+	// Sendspin) is asked to stop too, not only this player's stream; it counts the stop itself.
+	p.Transport(TransportStop)
+}
+
+// StopCount is a count of definite stops of the music here, for whatever holds a page up for music on
+// its way and has to know it was stopped instead. It only goes up.
+func (p *Player) StopCount() uint64 { return p.stops.Load() }
 
 // CarriedState is what a carried stream is doing, for whatever has to show or report it: what the
 // remote said, and playing until it has said anything. A remote that said it stopped is not playing,
@@ -1202,7 +1361,7 @@ func (p *Player) External() uint64 {
 	p.remoteLast.Store(true)
 	p.nextTitle.Store(nil)
 	n := p.remote.take()
-	p.stream.Stop()
+	p.stream.stopLoaded()
 	p.refresh()
 	return n
 }
@@ -1275,9 +1434,11 @@ func (p *Player) Carried() bool {
 // ExternalTrack takes what a remote says it is playing, so the room can name it. An empty title means
 // the remote has stopped naming anything.
 func (p *Player) ExternalTrack(title, artist, album string) {
-	p.extTrack.Store(remoteTrack{Title: title, Artist: artist, Album: album})
+	pos, ok := TrackPosition(title)
+	t := remoteTrack{Title: title, Artist: artist, Album: album, Live: ok && pos.Dur == 0}
+	p.extTrack.Store(t)
 	if title != "" {
-		p.lastExt.Store(lastTrack{remoteTrack: remoteTrack{Title: title, Artist: artist, Album: album}})
+		p.lastExt.Store(lastTrack{remoteTrack: t})
 	} else {
 		if l, _ := p.lastExt.Load().(lastTrack); l.Title != "" && l.clearedAt.IsZero() {
 			l.clearedAt = time.Now()
@@ -1318,20 +1479,39 @@ func (p *Player) HoldRemote() {
 	if t.Title == "" {
 		return
 	}
+	if !t.Live {
+		if pos, ok := TrackPosition(t.Title); ok && pos.Dur == 0 {
+			t.Live = true
+		}
+	}
 	p.held.Store(heldTrack{remoteTrack: t, at: time.Now()})
+}
+
+func (p *Player) currentHeld() (heldTrack, bool) {
+	h, _ := p.held.Load().(heldTrack)
+	if h.at.IsZero() || time.Since(h.at) > stoppedFor {
+		return heldTrack{}, false
+	}
+	if playing, paused := p.stream.Playing(); playing || paused {
+		return heldTrack{}, false
+	}
+	return h, true
 }
 
 // Held is a remote's track paused from here and still worth offering to play: until something plays,
 // it is stopped, or stoppedFor goes by, as this player's own paused track is ended then.
 func (p *Player) Held() (title, artist, album string, ok bool) {
-	h, _ := p.held.Load().(heldTrack)
-	if h.at.IsZero() || time.Since(h.at) > stoppedFor {
-		return "", "", "", false
-	}
-	if playing, paused := p.stream.Playing(); playing || paused {
+	h, ok := p.currentHeld()
+	if !ok {
 		return "", "", "", false
 	}
 	return h.Title, h.Artist, h.Album, true
+}
+
+// HeldLive reports whether the held track paused from here is a live stream.
+func (p *Player) HeldLive() bool {
+	h, ok := p.currentHeld()
+	return ok && h.Live
 }
 
 // ForgetHeld lets a held track go: the music is over, whatever it was.
@@ -1363,6 +1543,37 @@ func (p *Player) ScreenState() (playing, paused bool) {
 func (p *Player) Track() (title, artist, album string) {
 	t, _ := p.extTrack.Load().(remoteTrack)
 	return t.Title, t.Artist, t.Album
+}
+
+// TrackLive reports whether the carried track is a live stream (a track with no duration).
+// Once a zero-duration position is seen for the current track, Live is recorded on the stored
+// track so a later ClearPosition does not drop it when metadata arrived before progress.
+func (p *Player) TrackLive() bool {
+	t, _ := p.extTrack.Load().(remoteTrack)
+	if t.Title == "" {
+		return false
+	}
+	if pos, ok := TrackPosition(t.Title); ok {
+		if pos.Dur == 0 {
+			if !t.Live {
+				p.markExternalLive(t)
+			}
+			return true
+		}
+		return false
+	}
+	return t.Live
+}
+
+func (p *Player) markExternalLive(t remoteTrack) {
+	live := t
+	live.Live = true
+	p.extTrack.CompareAndSwap(t, live)
+	if l, _ := p.lastExt.Load().(lastTrack); l.remoteTrack == t {
+		prev := l
+		l.Live = true
+		p.lastExt.CompareAndSwap(prev, l)
+	}
 }
 
 // Playing reports what the track is doing, which is what decides whether a turn has anything to take
@@ -1440,6 +1651,36 @@ func receiverControl(name string) func(Transport) func() bool {
 		return ctl.(func(Transport) func() bool)
 	}
 	return nil
+}
+
+// receiverSkips holds, for the received sources that take a next or a previous themselves rather than
+// through a sender's ReceiverControl, how to ask them (ReceiverSkip).
+var receiverSkips sync.Map // name → receiverSkip
+
+type receiverSkip struct {
+	reaches func() bool
+	skip    func(Transport)
+}
+
+// ReceiverSkip gives the received source name a next and a previous of its own: DLNA's renderer, which
+// has no queue to skip through but tells the controllers listening to it that one was pressed, so one of
+// them can. reaches says whether anybody would hear it now (SkipReaches), and a skip is passed on only
+// then: with nobody listening, a next does what it does for any other received track. skip is called on
+// the screen's goroutine, and only starts what it sends.
+func ReceiverSkip(name string, reaches func() bool, skip func(Transport)) {
+	receiverSkips.Store(name, receiverSkip{reaches, skip})
+}
+
+func receiverSkipFor(name string) (receiverSkip, bool) {
+	if sk, ok := receiverSkips.Load(name); ok {
+		return sk.(receiverSkip), true
+	}
+	return receiverSkip{}, false
+}
+
+func receiverSkipReaches(name string) bool {
+	sk, ok := receiverSkipFor(name)
+	return ok && sk.reaches()
 }
 
 // tellSender passes t on to the sender of the received track named from, after whatever was passed on
@@ -1643,6 +1884,7 @@ func (p *Player) PlayTitledChecked(url string, title Title, within time.Duration
 // one does not come back when this one ends - but it is still holding the room, and a room playing along
 // with the house has to leave the group before anything of its own starts, or the house goes with it.
 func (p *Player) ours() {
+	p.settleGen.Add(1)
 	p.remoteLast.Store(false)
 	// A title is for the next play_media; anything else starting first was not it (title.go).
 	p.nextTitle.Store(nil)
@@ -1658,21 +1900,68 @@ func (p *Player) PlayReceived(name string, src PCMSource, rate, channels int) {
 	p.stream.PlayPCM(name, src, rate, channels)
 }
 
+// Speaking is whether a reply or an announcement is sounding now: how something that asked Home
+// Assistant to say words here can tell they have been said.
+func (p *Player) Speaking() bool { return p.speaking.Load() }
+
+// PlayNamed starts url as a track named title, for a program on the device that may later act on its
+// own track and no other (an add-on's audio, feature/addonhost): Loaded is title, the same pointer, for
+// as long as that track is the one loaded. It plays once and ends, is never handed to the music
+// library, and is fetched guarded (Stream.PlayGuarded): never from the device itself.
+func (p *Player) PlayNamed(url string, title *Title) {
+	p.ours()
+	p.stream.PlayGuarded(url, title)
+}
+
+// Loaded is the title the loaded track was started with, nil when it was given none or nothing is
+// loaded.
+func (p *Player) Loaded() *Title { return p.stream.Title() }
+
+// Named is what the track started with title is doing while it is the one loaded (Stream.Named).
+func (p *Player) Named(title *Title) (paused, heard bool, at time.Duration, ok bool) {
+	return p.stream.Named(title)
+}
+
 // Receiving names what is being played from a remote, empty when nothing is.
 func (p *Player) Receiving() string { return p.stream.Receiving() }
+
+// ReceivedAudibleAt is when a received track last sent something audible (Stream.ReceivedAudibleAt).
+func (p *Player) ReceivedAudibleAt() time.Time { return p.stream.ReceivedAudibleAt() }
 
 // Heard is how far into the received track named name the room has heard, and whether that track is
 // the one loaded now (Stream.Heard).
 func (p *Player) Heard(name string) (time.Duration, bool) { return p.stream.Heard(name) }
 
-// receivedTrack is a receiver's song, and the received track it is about.
-type receivedTrack struct{ From, Title, Artist, Album string }
+// receivedTrack is a receiver's song, the display name for its source when it gave one (Source), and
+// the received track it is about (From).
+type receivedTrack struct{ From, Source, Title, Artist, Album string }
 
 // SetReceivedTrack takes what a receiver says it is playing, for the received track named from. An
 // empty title means it names nothing now.
 func (p *Player) SetReceivedTrack(from, title, artist, album string) {
-	p.recvTrack.Store(receivedTrack{From: from, Title: title, Artist: artist, Album: album})
+	p.SetReceivedTrackAs(from, "", title, artist, album)
+}
+
+// SetReceivedTrackAs is SetReceivedTrack with source naming what Now Playing and Home Assistant's
+// now_playing_source sensor call the sender (for example techo5:source="Plex" over DLNA), while
+// Receiving() keeps from as the receiver's identity.
+func (p *Player) SetReceivedTrackAs(from, source, title, artist, album string) {
+	p.recvTrack.Store(receivedTrack{From: from, Source: source, Title: title, Artist: artist, Album: album})
 	p.refresh()
+}
+
+// ReceivedSource is the display name the receiver playing now gave for its source, or from when none
+// was given; empty when nothing is being received.
+func (p *Player) ReceivedSource() string {
+	from := p.Receiving()
+	if from == "" {
+		return ""
+	}
+	t, _ := p.recvTrack.Load().(receivedTrack)
+	if t.From == from && t.Source != "" {
+		return t.Source
+	}
+	return from
 }
 
 // ReceivedTrack is what the receiver playing now said it is playing, if anything: only while its own
@@ -1742,11 +2031,12 @@ func (p *Player) apply(step int, tell bool) int {
 	p.step.Store(int32(step))
 
 	p.mp.SetVolume(float32(step) / VolumeSteps)
+	if p.vol != nil {
+		p.vol.Set(float32(step))
+	}
 	// Muted, the level moves but the speaker stays silent: Home Assistant still says muted, and only
 	// an unmute makes it audible again, at whatever level it has reached by then.
-	if !p.muted.Load() {
-		speaker.Get().SetVolume(step)
-	}
+	p.toSpeaker()
 	p.OnLevel.Emit(step)
 	if !tell {
 		return step
@@ -1758,15 +2048,44 @@ func (p *Player) apply(step int, tell bool) int {
 	return step
 }
 
+// toSpeaker puts the level on the speaker: the one held for an alarm's music, or nothing while muted,
+// or the volume.
+func (p *Player) toSpeaker() {
+	switch h := p.alarmStep.Load(); {
+	case h > 0:
+		speakerVolume(int(h - 1))
+	case p.muted.Load():
+		speakerVolume(0)
+	default:
+		speakerVolume(p.Volume())
+	}
+}
+
+// speakerVolume sets the speaker's level; a variable for the tests.
+var speakerVolume = func(step int) { speaker.Get().SetVolume(step) }
+
+// HoldVolume plays what plays here at step, whatever the volume and the mute say, until release: an
+// alarm's music, which rings at the ring volume (#651). The volume is not changed, saved or shown, so
+// Home Assistant goes on reading the one it set; a change to it while held is kept, and heard once
+// release puts the speaker back to it. release may be called more than once.
+func (p *Player) HoldVolume(step int) (release func()) {
+	step = max(0, min(step, VolumeSteps))
+	p.alarmStep.Store(int32(step) + 1)
+	p.toSpeaker()
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			p.alarmStep.Store(0)
+			p.toSpeaker()
+		})
+	}
+}
+
 // Mute drops the output without losing the level it was at.
 func (p *Player) Mute(muted bool) {
 	p.muted.Store(muted)
 	p.mp.SetMuted(muted)
-	if muted {
-		speaker.Get().SetVolume(0)
-	} else {
-		speaker.Get().SetVolume(p.Volume())
-	}
+	p.toSpeaker()
 	p.OnMute.Emit(muted)
 }
 
@@ -1795,6 +2114,18 @@ func (p *Player) Adjust(delta int) {
 func (p *Player) show(step int) {
 	frame := led.Volume(float64(step) / VolumeSteps)
 	led.Get().Claim(led.PriorityNotice).PaintFor(frame, volumeFlash)
+}
+
+// endRepeat is whether e is a held volume button repeating past the end of the range, where a step
+// changes nothing: it is let go by, so the hold goes quiet at the top or the bottom rather than chiming,
+// telling Home Assistant and flashing the ring five times a second until it lifts. The press itself
+// still chimes there once, as a tap does, so the end is heard. The settings screen's held + and − stop
+// the same way.
+func endRepeat(e buttons.Event, step int) bool {
+	if e.Kind != buttons.Repeat {
+		return false
+	}
+	return (e.Name == buttons.VolumeUp && step >= VolumeSteps) || (e.Name == buttons.VolumeDown && step <= 0)
 }
 
 // Volume is the current level in steps, 0..VolumeSteps.

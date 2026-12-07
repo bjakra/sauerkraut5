@@ -83,7 +83,11 @@ const (
 const (
 	slideshowUnreadable = "photos: folder unreadable"
 	slideshowEmpty      = "photos: folder is empty"
+	slideshowNoneShown  = "photos: none this screen can show"
 )
+
+// slideshowUndecodableMost is the most photos kept as not decodable here.
+const slideshowUndecodableMost = 4096
 
 // slideshowIdleDefault is how long Screensaver mode waits for when IdleMinutes is unset.
 const slideshowIdleDefault = 5 * time.Minute
@@ -96,6 +100,13 @@ const (
 	slideshowScreensaverLabel = "Screensaver"
 )
 
+// The clock position select's options (#573).
+const (
+	slideshowAtTopLabel    = "Top"
+	slideshowAtCenterLabel = "Center"
+	slideshowAtBottomLabel = "Bottom"
+)
+
 // The overlay select's options.
 const (
 	slideshowOverlayOffLabel    = "Off"
@@ -106,8 +117,11 @@ const (
 
 type slideshowState struct {
 	children []hass.Media // the source's playable children, last browsed
-	browsed  time.Time
-	idx      int
+	// undecodable is the photos fetched that are no picture this screen decodes (an iPhone's HEIC
+	// itself, where the source does not serve it as a JPEG): skipped from then on, not fetched again.
+	undecodable map[string]bool
+	browsed     time.Time
+	idx         int
 
 	image *image.RGBA
 	prev  *image.RGBA // what was showing before image, faded out while at is within slideshowFade
@@ -193,6 +207,16 @@ func (f *Feature) buildSlideshowSelect() {
 		Options:   []string{slideshowOverlayOffLabel, slideshowOverlaySmallLabel, slideshowOverlayMediumLabel, slideshowOverlayNormalLabel},
 		OnCommand: func(v string) { f.ChooseSlideshowOverlay(slideshowOverlayFor(v)) },
 	}
+	f.slideshowAtSel = &esphome.Select{
+		Base: esphome.Base{
+			ObjectID: "slideshow_screensaver_position",
+			Name:     "Screensaver clock position",
+			Icon:     "mdi:format-vertical-align-center",
+			Category: esphome.CategoryConfig,
+		},
+		Options:   []string{slideshowAtTopLabel, slideshowAtCenterLabel, slideshowAtBottomLabel},
+		OnCommand: func(v string) { f.ChooseSlideshowClockAt(slideshowAtFor(v)) },
+	}
 	f.slideshowIdleNum = &esphome.Number{
 		Base: esphome.Base{
 			ObjectID: "slideshow_screensaver_idle",
@@ -273,6 +297,15 @@ func (f *Feature) buildSlideshowSelect() {
 			Category: esphome.CategoryConfig,
 		},
 		OnCommand: func(on bool) { f.SetSlideshowWeather(on) },
+	}
+	f.slideshowCountdownSw = &esphome.Switch{
+		Base: esphome.Base{
+			ObjectID: "slideshow_countdown",
+			Name:     "Photo countdown",
+			Icon:     "mdi:timer-sand",
+			Category: esphome.CategoryConfig,
+		},
+		OnCommand: func(on bool) { f.SetSlideshowCountdown(on) },
 	}
 	f.immichFavoritesSw = &esphome.Switch{
 		Base: esphome.Base{
@@ -380,6 +413,26 @@ func slideshowOverlayLabelFor(overlay string) string {
 	return slideshowOverlayNormalLabel
 }
 
+func slideshowAtFor(v string) string {
+	switch v {
+	case slideshowAtCenterLabel:
+		return config.SlideshowAtCenter
+	case slideshowAtBottomLabel:
+		return config.SlideshowAtBottom
+	}
+	return ""
+}
+
+func slideshowAtLabelFor(at string) string {
+	switch at {
+	case config.SlideshowAtCenter:
+		return slideshowAtCenterLabel
+	case config.SlideshowAtBottom:
+		return slideshowAtBottomLabel
+	}
+	return slideshowAtTopLabel
+}
+
 // ChooseSlideshowMode sets the display mode.
 func (f *Feature) ChooseSlideshowMode(mode string) {
 	s := config.Get().Home.Slideshow
@@ -411,6 +464,28 @@ func (f *Feature) ChooseSlideshowOverlay(overlay string) {
 	f.slideshowOverlaySel.Set(slideshowOverlayLabelFor(overlay))
 	f.Changed.Emit(struct{}{})
 }
+
+// ChooseSlideshowClockAt sets where on the screen the screensaver's clock sits (#573): config.SlideshowAtCenter,
+// config.SlideshowAtBottom, or empty for the top. Only how the screensaver is drawn changes.
+func (f *Feature) ChooseSlideshowClockAt(at string) {
+	s := config.Get().Home.Slideshow
+	if s.OverlayAt == at {
+		f.slideshowAtSel.Set(slideshowAtLabelFor(at))
+		return
+	}
+	s.OverlayAt = at
+	if err := config.Set().Home().Slideshow(s); err != nil {
+		slog.Warn("home: saving the screensaver clock position failed", "err", err)
+		return
+	}
+	slog.Info("home: screensaver clock position", "at", slideshowAtLabelFor(at))
+	f.slideshowAtSel.Set(slideshowAtLabelFor(at))
+	f.Changed.Emit(struct{}{})
+}
+
+// SlideshowClockAt is where the screensaver's clock sits: config.SlideshowAtCenter, config.SlideshowAtBottom, or
+// empty for the top.
+func (f *Feature) SlideshowClockAt() string { return config.Get().Home.Slideshow.OverlayAt }
 
 // SetSlideshowSource sets which media source to show photos from, from the home_slideshow action or
 // the screen's folder list. The source already showing is read again (rereadSlideshow) rather than
@@ -684,6 +759,76 @@ func (f *Feature) SetSlideshowWeather(on bool) {
 // SlideshowWeather is whether the screensaver's clock has the weather with it.
 func (f *Feature) SlideshowWeather() bool { return config.Get().Home.Slideshow.Weather }
 
+// SetSlideshowCountdown draws each photo's time going over the screensaver, or not (#656). As with the
+// weather, only how the screensaver is drawn changes.
+func (f *Feature) SetSlideshowCountdown(on bool) {
+	f.slideshowCountdownSw.Set(on)
+	s := config.Get().Home.Slideshow
+	if s.Countdown == on {
+		return
+	}
+	s.Countdown = on
+	if err := config.Set().Home().Slideshow(s); err != nil {
+		slog.Warn("home: saving the photo countdown failed", "err", err)
+		return
+	}
+	f.Changed.Emit(struct{}{})
+}
+
+// SlideshowCountdown is whether the screensaver draws each photo's time going.
+func (f *Feature) SlideshowCountdown() bool { return config.Get().Home.Slideshow.Countdown }
+
+// SlideshowProgress is how much of the screensaver photo's time has gone at now, 0 as it comes up to 1
+// as the next one is due, for the countdown to draw; false when there is none to draw: the countdown
+// off, the slideshow not in Screensaver mode, the weather art up, or no photo yet. A new photo starts it
+// again from 0, one a swipe turned to too, whose time is the swipe's hold.
+func (f *Feature) SlideshowProgress(now time.Time) (float64, bool) {
+	done, _, ok := f.SlideshowTimeGone(now)
+	return done, ok
+}
+
+// SlideshowTimeGone is SlideshowProgress with the photo's whole time as well, from when it came up to
+// when the next is due, so the screen can tell how often the countdown has moved far enough to be
+// drawn again.
+func (f *Feature) SlideshowTimeGone(now time.Time) (done float64, whole time.Duration, ok bool) {
+	h := config.Get().Home.Slideshow
+	if !h.Countdown || h.Mode != config.SlideshowScreensaver || h.Art {
+		return 0, 0, false
+	}
+	f.mu.Lock()
+	up, at, hold, ticks := f.slideshow.image != nil, f.slideshow.at, f.slideshow.holdUntil, f.slideshowTicks
+	f.mu.Unlock()
+	if !up {
+		return 0, 0, false
+	}
+	end := photoEnd(at, slideshowInterval(h), hold, ticks)
+	return photoDone(now, at, end), end.Sub(at), true
+}
+
+// photoEnd is when the slideshow moves on from a photo put up at at: once it has had its time every,
+// and a swipe's hold is over, at the first of slideshowLoop's looks from then on (one every
+// slideshowTick from ticks). With no loop running (ticks zero), the moment it is due.
+func photoEnd(at time.Time, every time.Duration, hold, ticks time.Time) time.Time {
+	due := at.Add(every)
+	if hold.After(due) {
+		due = hold
+	}
+	if ticks.IsZero() || !due.After(ticks) {
+		return due
+	}
+	looks := (due.Sub(ticks) + slideshowTick - 1) / slideshowTick
+	return ticks.Add(looks * slideshowTick)
+}
+
+// photoDone is how much of the time from from to to has gone at now, 0 to 1. A photo already due (a
+// re-read brought the next one forward) is all gone.
+func photoDone(now, from, to time.Time) float64 {
+	if !to.After(from) {
+		return 1
+	}
+	return min(max(float64(now.Sub(from))/float64(to.Sub(from)), 0), 1)
+}
+
 // SetImmichFavorites shows only Immich's favorites, or every photo the source has.
 func (f *Feature) SetImmichFavorites(on bool) {
 	f.changeSlideshow(func(s *config.Slideshow) { s.ImmichFavorites = on })
@@ -835,9 +980,16 @@ func photoSources(top hass.Media) []hass.Media {
 	return out
 }
 
+// slideshowTick is how often slideshowLoop looks whether a photo has had its time: the next photo comes
+// at the first look after that, not at the moment it is due.
+const slideshowTick = 30 * time.Second
+
 // slideshowLoop advances the slideshow while Background mode is on. Run from Feature.Run.
 func (f *Feature) slideshowLoop(ctx context.Context) {
-	t := time.NewTicker(30 * time.Second)
+	f.mu.Lock()
+	f.slideshowTicks = time.Now() // the countdown works out the looks from it (photoEnd)
+	f.mu.Unlock()
+	t := time.NewTicker(slideshowTick)
 	defer t.Stop()
 	for {
 		f.advanceSlideshow()
@@ -893,6 +1045,17 @@ func (f *Feature) advance(force bool) {
 		if err != nil {
 			slog.Warn("home: slideshow photo", "id", id, "err", err)
 			last = err
+			if errors.Is(err, image.ErrFormat) {
+				f.mu.Lock()
+				if len(f.slideshow.undecodable) >= slideshowUndecodableMost {
+					f.slideshow.undecodable = nil // a huge folder of them: forget, rather than grow
+				}
+				if f.slideshow.undecodable == nil {
+					f.slideshow.undecodable = map[string]bool{}
+				}
+				f.slideshow.undecodable[id] = true
+				f.mu.Unlock()
+			}
 			continue
 		}
 		ids, srcs := []string{id}, []image.Image{src}
@@ -1126,7 +1289,10 @@ func (f *Feature) SlideshowCaptions() []PhotoCaption {
 // fetchCounts is whether a look whose photos all failed, the last with err, says the source is in
 // trouble: not when Immich has merely no preview of them yet, which a library just added is short of
 // for hours while it makes them.
-func fetchCounts(err error) bool { return err != nil && !errors.Is(err, errImmichGone) }
+func fetchCounts(err error) bool {
+	// A picture this screen does not decode came from a source that answered: not the source's trouble.
+	return err != nil && !errors.Is(err, errImmichGone) && !errors.Is(err, image.ErrFormat)
+}
 
 // nextSlideshowChild is the next photo's id to try, gathering the source again when the list is
 // stale or empty. A shuffled list is shuffled afresh each time round.
@@ -1172,16 +1338,26 @@ func (f *Feature) nextSlideshowChild(h config.Slideshow) (string, bool) {
 	if n == 0 {
 		return "", false
 	}
-	if f.slideshow.idx >= n {
-		f.slideshow.idx = 0
-		if !h.InOrder {
-			c := f.slideshow.children
-			rand.Shuffle(n, func(i, j int) { c[i], c[j] = c[j], c[i] })
+	// Each child once at most, past any this screen could not decode before.
+	for range n {
+		if f.slideshow.idx >= n {
+			f.slideshow.idx = 0
+			if !h.InOrder {
+				c := f.slideshow.children
+				rand.Shuffle(n, func(i, j int) { c[i], c[j] = c[j], c[i] })
+			}
+		}
+		id := f.slideshow.children[f.slideshow.idx].ID
+		f.slideshow.idx++
+		if !f.slideshow.undecodable[id] {
+			return id, true
 		}
 	}
-	id := f.slideshow.children[f.slideshow.idx].ID
-	f.slideshow.idx++
-	return id, true
+	// Every one is a picture this screen does not decode: as good as an empty folder, and said so.
+	f.mu.Unlock()
+	f.slideshowNothing(slideshowNoneShown)
+	f.mu.Lock()
+	return "", false
 }
 
 // slideshowNothing records a look that came back with nothing. After slideshowGiveUp of them in a
@@ -1271,15 +1447,31 @@ func gatherSlideshow(h config.Slideshow) ([]hass.Media, error) {
 // calls it playable is not asked: its Immich source marks every photo can_play false, only so that its
 // own media browser draws no play button over a picture (#523). Not being a folder, and being a
 // picture by its type or name, is what counts.
-func SlideshowPhoto(m hass.Media) bool { return !m.CanExpand && isPhoto(m) }
+//
+// That source names each picture by the type it was taken in, but serves Immich's own rendering of it:
+// a DNG from it comes as a JPEG and is shown like any other (#530). Any picture of it is let through,
+// and one that comes as something the device can't decode fails to fetch, so the slideshow goes on to
+// the next.
+func SlideshowPhoto(m hass.Media) bool {
+	if m.CanExpand {
+		return false
+	}
+	if strings.HasPrefix(m.ID, "media-source://immich/") && strings.HasPrefix(strings.ToLower(m.Kind), "image/") {
+		return true
+	}
+	return isPhoto(m)
+}
 
 // isPhoto is whether an entry is a picture the device can show, going by the type Home
-// Assistant gives it, or failing that its name. Only JPEG and PNG: those are the decoders built in,
-// and a GIF or a WebP would only be fetched to be skipped.
+// Assistant gives it, or failing that its name. JPEG and PNG are the decoders built in, and a GIF or a
+// WebP would only be fetched to be skipped. HEIC and HEIF are let through as well: Home Assistant names
+// an entry's type from its file name, and a source such as Synology Photos' shared albums serves an
+// iPhone's HEIC picture as a JPEG of it (#623). The picture is decoded by what it is, not by that name,
+// so one that really is HEIC fails to decode and the slideshow goes on to the next.
 func isPhoto(m hass.Media) bool {
 	k := strings.ToLower(m.Kind)
 	switch k {
-	case "image/jpeg", "image/jpg", "image/png":
+	case "image/jpeg", "image/jpg", "image/png", "image/heic", "image/heif":
 		return true
 	}
 	if strings.HasPrefix(k, "image") {
@@ -1289,7 +1481,7 @@ func isPhoto(m hass.Media) bool {
 		return false
 	}
 	switch strings.ToLower(path.Ext(m.ID)) {
-	case ".jpg", ".jpeg", ".png":
+	case ".jpg", ".jpeg", ".png", ".heic", ".heif":
 		return true
 	}
 	return false
@@ -1311,16 +1503,20 @@ func fetchShown(ids []string, whole bool) (*image.RGBA, error) {
 // pairGap is the dark line between the two photos of a pair, in pixels.
 const pairGap = 6
 
-// fitShown fits one photo to the panel, cropped to fill it or whole with blurred sides; or two side
-// by side, each the same way in its half.
+// fitShown fits one photo to the panel, whole with blurred sides, or filling it (fitFilled); or two side
+// by side, each cropped to fill its half unless whole is asked for.
 func fitShown(srcs []image.Image, whole bool) *image.RGBA {
+	sw, sh := slideshowSize()
+	if len(srcs) < 2 {
+		if whole {
+			return fitWhole(srcs[0], sw, sh)
+		}
+		return fitFilled(srcs[0], sw, sh)
+	}
+	// A pair is two tall photos, one in each half: the halves are made for them, so they fill them.
 	fit := cropToFill
 	if whole {
 		fit = fitWhole
-	}
-	sw, sh := slideshowSize()
-	if len(srcs) < 2 {
-		return fit(srcs[0], sw, sh)
 	}
 	out := image.NewRGBA(image.Rect(0, 0, sw, sh))
 	draw.Draw(out, out.Rect, image.Black, image.Point{}, draw.Src)
@@ -1328,6 +1524,43 @@ func fitShown(srcs []image.Image, whole bool) *image.RGBA {
 	draw.Draw(out, image.Rect(0, 0, half, sh), fit(srcs[0], half, sh), image.Point{}, draw.Src)
 	draw.Draw(out, image.Rect(sw-half, 0, sw, sh), fit(srcs[1], half, sh), image.Point{}, draw.Src)
 	return out
+}
+
+// The shapes fitFilled tells apart (#581). A screen within squareLow..squareHigh across over down is
+// square-ish (the Spot's); a photo is landscape when it is more than squareHigh times as wide as it is tall, portrait when taller by as much, and
+// a nearly square photo is neither.
+const (
+	squareLow  = 0.87
+	squareHigh = 1.15
+)
+
+// shapeFills is whether a photo of sw x sh may be cropped to fill a screen of w x h: its orientation is
+// the screen's. A landscape screen crops landscape photos and shows portrait and square ones whole; a
+// portrait screen the other way round. A square-ish screen (the Spot's) has no orientation, so every
+// photo fills it, as before #581: somebody who wants them whole there turns Show whole photo on.
+func shapeFills(sw, sh, w, h int) bool {
+	if sw <= 0 || sh <= 0 || w <= 0 || h <= 0 {
+		return true
+	}
+	photo, screen := float64(sw)/float64(sh), float64(w)/float64(h)
+	switch {
+	case screen > squareLow && screen < squareHigh:
+		return true
+	case screen >= squareHigh:
+		return photo > squareHigh
+	}
+	return photo < 1/squareHigh
+}
+
+// fitFilled fits a photo to w x h when Show whole photo is off: cropped to fill it if its orientation is
+// the screen's, else whole on its blurred copy, as Show whole photo has it, rather than losing the top
+// of a portrait photo's heads on a wide screen (#581).
+func fitFilled(src image.Image, w, h int) *image.RGBA {
+	b := src.Bounds()
+	if shapeFills(b.Dx(), b.Dy(), w, h) {
+		return cropToFill(src, w, h)
+	}
+	return fitWhole(src, w, h)
 }
 
 // fetchSlideshowImage resolves, fetches and fits one photo to the panel: cropped to fill it, or whole

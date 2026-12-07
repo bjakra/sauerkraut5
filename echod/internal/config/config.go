@@ -47,12 +47,13 @@ type Config struct {
 	Timers         Timers         `json:"timers"`
 	Dashboard      Dashboard      `json:"dashboard"`
 	Calendar       Calendar       `json:"calendar"`
+	Cast           Cast           `json:"cast"`
 	Todo           Todo           `json:"todo,omitempty"`
 	Brain          Brain          `json:"brain"`
 	Deck           Deck           `json:"deck,omitempty"`
 	Video          Video          `json:"video,omitempty"`
 	Tailscale      Tailscale      `json:"tailscale"`
-	Netbird        Netbird        `json:"netbird"`
+	Netbird        Netbird        `json:"netbird"` // the built-in NetBird's, gone since #580 (netbird.go)
 	Nearest        Nearest        `json:"nearest,omitempty"`
 	Remote         Remote         `json:"remote,omitempty"`
 	CamStream      CamStream      `json:"cam_stream,omitempty"`
@@ -119,6 +120,7 @@ func (w Writer) MusicAssistant() MusicAssistantWriter { return MusicAssistantWri
 func (w Writer) Home() HomeWriter                     { return HomeWriter(w) }
 func (w Writer) Dashboard() DashboardWriter           { return DashboardWriter(w) }
 func (w Writer) Calendar() CalendarWriter             { return CalendarWriter(w) }
+func (w Writer) Cast() CastWriter                     { return CastWriter(w) }
 func (w Writer) Todo() TodoWriter                     { return TodoWriter(w) }
 func (w Writer) Brain() BrainWriter                   { return BrainWriter(w) }
 func (w Writer) TalkBack() TalkBackWriter             { return TalkBackWriter(w) }
@@ -173,6 +175,11 @@ func (w Writer) KeepClips(v bool) error {
 		return w.st.UpdateOrUndo(func(c *Config) { c.Wake.KeepClips = true })
 	}
 	return w.st.Update(func(c *Config) { c.Wake.KeepClips = false })
+}
+
+// SendDirection records whether Wake word direction is sent to Home Assistant.
+func (w Writer) SendDirection(v bool) error {
+	return w.st.Update(func(c *Config) { c.Wake.SendDirection = v })
 }
 
 func errSlot(n int) error { return fmt.Errorf("config: wake slot %d", n) }

@@ -27,16 +27,16 @@ import (
 func videoCovered(s scene) bool {
 	// A cue's light, and its captions while they stay: the video stays paused until they are gone.
 	turn := s.phase == "listening" || s.phase == "thinking" || s.phase == "replying" || cueLit(s.cue) ||
-		(s.cue != "" && cueWords(s.cue, s.heard, s.reply) != "")
+		(s.cue != "" && (cueWords(s.cue, s.heard, s.reply) != "" || s.failed != ""))
 	return s.call.Phase != phone.Idle || s.ring.any() || s.pin.open || s.setupAsking || s.showVideoAsk || s.bt.Pairing ||
-		s.showWifi || s.showCamera || s.showSheet || turn
+		s.showWifi || s.showCamera || s.showSheet || s.showCast || addonHoldingNow() || turn
 }
 
 // videoScene fills in the video's part of the scene, and tells the player whether it is covered.
 func (d *Display) videoScene(s *scene, now time.Time) {
 	st := video.Get().State()
 	s.video = st
-	if id, from, title, ok := video.Get().Asking(); ok {
+	if id, from, title, ok := video.Get().Asking(); ok && !addonHoldingNow() {
 		s.showVideoAsk, s.videoAsk = true, videoAsk{id: id, from: from, title: title}
 	}
 	// What draw() puts over the question (render.go) leaves it undrawn, and so unanswerable.
@@ -52,12 +52,20 @@ func (d *Display) videoScene(s *scene, now time.Time) {
 	up := st.Active() && st.Phase != video.Asking
 	s.showVideo = (up || failedRecently) && !videoCovered(*s)
 	video.Get().Covered(up && videoCovered(*s))
+	// How a place chosen on the bar would be sent, worked out before d.mu: it asks the player and the
+	// DLNA renderer, which have locks of their own.
+	route := videoSeekRoute(st)
+	fit := up && videoFittableNow(st)
 	d.mu.Lock()
 	if up {
 		d.videoTried = st.ID
 	}
 	controls := now.Before(d.videoUntil) || st.Phase == video.Paused || st.Phase == video.Loading || !st.Frames
 	s.videoControls = controls
+	s.videoSkip = up && videoSkippable(st)
+	s.videoFit = fit
+	// The bar to seek on, for a video somebody can move through, showing the place a finger is choosing.
+	s.videoSeek = d.seekShowLocked(route, st.Pos, now)
 	s.videoLive = s.showVideo && up && st.Frames
 	d.videoOnScreen = s.showVideo
 	d.videoLive = s.videoLive
@@ -93,6 +101,12 @@ func (d *Display) videoGesture(g touch.Gesture) {
 		d.mu.Unlock()
 		return
 	}
+	// The bar to seek on, while the controls are up (videoBarUp): a finger on it is its, and keeps them
+	// up. With the controls away, a tap on where the bar was brings them back, as anywhere else.
+	if d.videoBarUp(video.Get().State()) && d.seekGesture(g) {
+		d.showVideoControls()
+		return
+	}
 	switch g.Kind {
 	case touch.SwipeDown:
 		slog.Info("screen: video stopped by a swipe")
@@ -121,6 +135,15 @@ func (d *Display) videoGesture(g touch.Gesture) {
 			d.showVideoControls()
 		case videoTapLouder:
 			go media.Get().Adjust(+1)
+			d.showVideoControls()
+		case videoTapBack:
+			go videoSkip(media.TransportPrevious)
+			d.showVideoControls()
+		case videoTapNext:
+			go videoSkip(media.TransportNext)
+			d.showVideoControls()
+		case videoTapFit:
+			go videoRefit(st.ID)
 			d.showVideoControls()
 		default:
 			// Off the controls: they go, and the picture is the whole screen again.
@@ -162,7 +185,9 @@ func (d *Display) answerVideoShots() {
 	for {
 		select {
 		case ch := <-d.shots:
-			ch <- d.vp.shot(d.dev, d.r.dst)
+			img := d.vp.shot(d.dev, d.r.dst)
+			d.r.hideSecrets(img) // in case the sign-in page is what is drawn over it
+			ch <- img
 		default:
 			return
 		}

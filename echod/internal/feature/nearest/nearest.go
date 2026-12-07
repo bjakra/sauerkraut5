@@ -3,10 +3,30 @@
 // Home Assistant keeps whichever device reaches it first and refuses the rest, which is the fastest
 // device rather than the one somebody spoke to. With this on, a device that hears its wake word tells the
 // others how well it heard it, waits a moment to hear from them, and only opens its turn if none of them
-// heard it better. The others go back to listening without a sound.
+// heard it better. The others go back to listening.
+//
+// The wake sound does not wait for that (#727). A device that heard the word for sure and clearly chimes
+// the moment it hears it, as it would with nobody to ask, and then takes part as before: the one that
+// answers opens its turn without a second sound, and the others do nothing more, with no turn, nothing
+// sent to Home Assistant and nothing on the screen or the ring. Two devices that both heard the word
+// both chime, and that is the price of not making everybody wait for the decision; the sound of one
+// that does not answer can be heard near the start of the request the other sends. A wake word that may
+// still not open anything chimes only once it does, as before: one this device was not sure of (asked
+// about), one heard faintly (asked about if it wins), one said over this device's own reply, and one
+// held for a command word. So do a device on an older release and a wake word over a ringing alarm or
+// timer (voice's ChimeNow); a slot that calls a contact makes no wake sound at all.
 //
 // How well is how far the word stood out from the device's own room (hardware/mic's Standout), plus an
 // offset of the device's own for hardware that hears louder or quieter than the rest.
+//
+// A device that is not sure it heard its wake word asks Home Assistant, which takes most of a second
+// (#685). It says so to the others as it asks, with how well it heard it: an unsure claim. A device that
+// heard the word for sure, but less well than that, waits for the answer before it opens its turn: the
+// unsure device's claim once Home Assistant has heard the word too, which it then loses to, or the unsure
+// claim withdrawn, or unsureFor gone by, after which it answers. An unsure claim never makes a device
+// stand down by itself, so a wake Home Assistant turns down costs the device somebody is talking to a
+// moment's wait at most, never the answer. Its word is unsurePrefix and the wake word, which a device on
+// an older release takes for another word and ignores.
 //
 // A device that has already answered keeps the turn. A claim that arrives after that, however much better,
 // is told so, and the device that sent it stands down: taking the turn away would leave nobody answering,
@@ -25,9 +45,12 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"math"
 	"net"
 	"net/http"
+	"net/netip"
 	"sync"
+	"syscall"
 	"time"
 
 	esphome "github.com/ygelfand/go-esphome-device"
@@ -37,6 +60,7 @@ import (
 	"github.com/HuskerMinion/techo5/echod/internal/feature/announce"
 	"github.com/HuskerMinion/techo5/echod/internal/feature/phone"
 	"github.com/HuskerMinion/techo5/echod/internal/feature/voice"
+	"github.com/HuskerMinion/techo5/echod/internal/feature/wakeword"
 	"github.com/HuskerMinion/techo5/echod/internal/feature/web"
 	"github.com/HuskerMinion/techo5/echod/internal/hardware/mic"
 	"github.com/HuskerMinion/techo5/echod/internal/layout"
@@ -67,15 +91,39 @@ const (
 
 	// maxPeers bounds the devices one wake word is told to, which mDNS alone decides.
 	maxPeers = 16
+
+	// unsurePrefix makes an unsure claim's word: the wake word asked about, behind it.
+	unsurePrefix = "unsure:"
+
+	// unsureFor is how long an unsure claim is waited on. It is made as the unsure device's score
+	// first goes over its confirm threshold, and the question goes once the score has fallen away, up
+	// to 600 ms later (detect's CandidateFor); then Home Assistant hears the word, most often well
+	// inside 1.5 s, and the claim that follows crosses the network. The microphones' history
+	// (mic.Held) still reaches back to the word after it. A question can run longer than this (voice's
+	// confirmStartFor and confirmFor, #795), but a device sure of the word does not wait that out: it
+	// is held this long at most.
+	unsureFor = 2200 * time.Millisecond
+
+	// heldPoll is how often a device waiting on an unsure claim looks again.
+	heldPoll = 50 * time.Millisecond
 )
 
 // claim is what a device says when it hears its wake word. Word is which wake word, so two people
 // saying different ones to different devices at once are not taken for one person saying one.
+//
+// Withdrawn is an unsure claim taken back: Home Assistant did not hear the word, or the device gave up
+// asking.
 type claim struct {
-	From  string  `json:"from"`
-	Turn  string  `json:"turn"`
-	Word  string  `json:"word,omitempty"`
-	Score float64 `json:"score"`
+	From      string  `json:"from"`
+	Turn      string  `json:"turn"`
+	Word      string  `json:"word,omitempty"`
+	Score     float64 `json:"score"`
+	Withdrawn bool    `json:"withdrawn,omitempty"`
+	Confirmed bool    `json:"confirmed,omitempty"`
+
+	// Mean is how far the word stood over this device's floor on average, in dB, which breaks a near-tie
+	// in score (better). An older device does not send it, and nor does a word that is not a wake word.
+	Mean *float64 `json:"mean,omitempty"`
 }
 
 // arrived is a claim from another device and when it came.
@@ -90,13 +138,30 @@ type pending struct {
 	at     time.Time // when the word was heard
 	window time.Duration
 
+	// peers is how many devices were told of it, for the log.
+	peers int
+
 	// clarity is how clearly this device heard it, before the offset and a call's lead: what Confirm
 	// below nearest-device score is measured against (#503), so an offset set to lean the decision
 	// doesn't make every wake faint, or none.
 	clarity float64
 
-	// answered is set once the turn opened here; elsewhere when a device that already answered said so.
+	// answered is set once the turn opened here; answeredAt when it did; elsewhere when a device that
+	// already answered said so.
 	answered, elsewhere bool
+	answeredAt          time.Time
+
+	// held is when this claim began waiting on an unsure one that beat it, zero while it has not.
+	held time.Time
+
+	// chimed is when the wake sound played as the word was heard (#727), zero when it did not: the
+	// turn that opens here then plays none of its own.
+	chimed time.Time
+
+	// lost runs when another device has the word instead (Confirmed): beaten, already answered, or a
+	// newer claim of this device's own took this one's place. Nil for a wake word heard here, which
+	// simply does not open.
+	lost func()
 }
 
 // Nearest is the switch, its two settings and the claims.
@@ -107,27 +172,49 @@ type Nearest struct {
 
 	// The device, replaced in tests: which wakes open a turn, whether one could, how well this device
 	// heard the word, whether it hears at all, the others, how a claim reaches them, and the clock.
+	// wokeClear is woke for a wake this device won against the others, with how clearly it heard it
+	// (pending.clarity), which the turn's event reports (#727), and when its wake sound played if that
+	// was as it was heard (chime), zero if the turn is to play it; woke is for one nothing measured.
 	woke      func(slot int, at time.Time)
+	wokeClear func(slot int, at time.Time, clarity float64, chimed time.Time)
+	// chime plays the wake sound for a wake word as it is heard, ahead of the decision, and says when,
+	// zero when it did not (voice's ChimeNow, #727).
+	chime     func(slot int) time.Time
 	wokeNow   func(slot int)
-	faint     func(slot int, at time.Time) // a faint win (won): asked about first, else woke's (#503)
+	faint     func(slot int, at time.Time, clarity float64) // a faint win (won): asked about first, else wokeClear's (#503)
 	busy      func() bool
+	cancel    func() // ends the turn running here (cutOff)
 	canAnswer func(slot int) bool
 	wakeWord  func(slot int) string
 	score     func() float64
+	mean      func() float64
 	hears     func() bool
 	// onCall is whether a call is up here and lets the wake word through (phone.WakeAllowed): a wake word
 	// heard during one is most likely for this device, the one somebody wants to hang up, so its claim
 	// leads by onCallLead. Only then: a device on a call that does not take wake words claims as any other.
 	onCall func() bool
-	peers  func() []announce.Peer
-	fanout func(peers []announce.Peer, mine *pending)
-	now    func() time.Time
-	after  func(d time.Duration, f func())
+	// interrupting is whether a wake word heard now takes a turn here over (voice.Interruptible):
+	// thinking or replying, not listening, when it is part of what is being said.
+	interrupting func() bool
+	peers        func() []announce.Peer
+	// peersHeard is when any other device was last heard on the network (announce.LastHeard), for the
+	// line a wake word with nobody to ask writes.
+	peersHeard    func() time.Time
+	fanout        func(peers []announce.Peer, mine *pending)
+	tell          func(peers []announce.Peer, c claim) // an unsure claim, or its withdrawal: nothing comes back
+	peerConfirmed func(word string)                    // another device's wake confirmed by Home Assistant (#832)
+	now           func() time.Time
+	after         func(d time.Duration, f func())
 
 	mu      sync.Mutex
 	enabled bool
 	others  []arrived
 	mine    *pending
+
+	// skipped is why the last wake word went to its turn at once, without a decision, and "" once one
+	// has taken part since. Each of those ways was silent, so a device that answered over the one
+	// somebody spoke to said nothing of why (#751); it is written when it changes, not at every wake.
+	skipped string
 }
 
 var (
@@ -159,22 +246,30 @@ func build() *Nearest {
 			Min: config.MinNearestOffset, Max: config.MaxNearestOffset, Step: 1, Unit: "dB",
 			Mode: esphome.NumberBox,
 		},
-		woke:      func(slot int, at time.Time) { voice.Get().WokeAt(slot, at) },
-		wokeNow:   func(slot int) { voice.Get().Woke(slot) },
-		faint:     func(slot int, at time.Time) { voice.Get().WokeFaint(slot, at) },
+		woke:    func(slot int, at time.Time) { voice.Get().WokeAt(slot, at) },
+		wokeNow: func(slot int) { voice.Get().Woke(slot) },
+		wokeClear: func(slot int, at time.Time, clarity float64, chimed time.Time) {
+			voice.Get().WokeChimed(slot, at, clarity, chimed)
+		},
+		chime:     func(slot int) time.Time { return voice.Get().ChimeNow(slot) },
+		faint:     func(slot int, at time.Time, clarity float64) { voice.Get().WokeFaint(slot, at, clarity) },
 		busy:      func() bool { return voice.Get().Busy() },
+		cancel:    func() { voice.Get().Cancel() },
 		canAnswer: func(slot int) bool { return voice.Get().CanAnswer(slot) },
 		wakeWord: func(slot int) string {
 			if ids := voice.Get().ActiveWakeWords(); slot >= 0 && slot < len(ids) {
-				return ids[slot]
+				return wordName(ids[slot])
 			}
 			return ""
 		},
-		score:  func() float64 { return mic.Get().Standout(heard) },
-		hears:  layout.HasMicrophone,
-		onCall: func() bool { return phone.Get().Busy() && phone.Get().WakeAllowed() },
-		peers:  announce.Peers,
-		now:    time.Now,
+		score:        func() float64 { return mic.Get().Standout(heard) },
+		mean:         func() float64 { return mic.Get().StandoutMean(heard) },
+		hears:        layout.HasMicrophone,
+		onCall:       func() bool { return phone.Get().Busy() && phone.Get().WakeAllowed() },
+		interrupting: func() bool { return voice.Get().Interruptible() },
+		peers:        announce.AllPeers, // a bridge that says calls=0 takes part here, and nowhere else
+		peersHeard:   announce.LastHeard,
+		now:          time.Now,
 		after: func(d time.Duration, f func()) {
 			time.AfterFunc(d, func() { safe.Go("nearest device decision", f) })
 		},
@@ -209,7 +304,19 @@ func build() *Nearest {
 			slog.Error("saving the nearest device offset failed", "err", err)
 		}
 	}
+	n.tell = func(peers []announce.Peer, c claim) {
+		if len(peers) > maxPeers {
+			peers = peers[:maxPeers]
+		}
+		for _, p := range peers {
+			safe.Go("nearest unsure claim", func() { post(p, c) })
+		}
+	}
+	n.peerConfirmed = func(word string) { voice.Get().PeerConfirmed(word) }
 	web.Handle(path, "", n.open, n.receive)
+	voice.SetConfirmedContest(n.Confirmed)
+	voice.SetAskingClaim(n.Asking)
+	voice.SetPeerWake(n.PeerWake)
 	return n
 }
 
@@ -247,12 +354,7 @@ func (n *Nearest) set(on bool) {
 
 // open is whether claims are taken: only while this device takes part, can hear a wake word at all
 // (not a Skylight), and the house has a word to sign them with.
-func (n *Nearest) open() bool {
-	n.mu.Lock()
-	on := n.enabled
-	n.mu.Unlock()
-	return on && n.hears() && config.Get().Home.HouseWord != ""
-}
+func (n *Nearest) open() bool { return n.closed() == "" }
 
 // hearing is the others that could claim a wake word: a device without microphones (a Skylight) never
 // does, and waiting on it would only cost the window. A device on an older release says nothing either
@@ -271,21 +373,75 @@ func hearing(peers []announce.Peer) []announce.Peer {
 // Woke is a wake word heard here, in place of voice's Woke. It opens the turn at once unless this device
 // takes part, could answer, and has somebody to ask who could hear it too; otherwise it claims the word, and opens the turn
 // after the window only if no device claimed it better or had already answered it.
+//
+// Claimed, it chimes at once (#727), unless it was said over a turn of this device's own (over), whose
+// claim leads and whose sound would land on the reply, or it was heard faintly (chimeAtOnce).
 func (n *Nearest) Woke(slot int) {
-	n.contend(n.wakeWord(slot), n.now(),
+	over := n.busy()
+	var lost func()
+	if over && n.claimsOver(true) {
+		lost = n.cutOff
+	}
+	var early func(clarity float64) time.Time
+	if !over {
+		early = func(clarity float64) time.Time { return n.chimeAtOnce(slot, clarity) }
+	}
+	n.contend(n.wakeWord(slot), n.now(), true,
 		func() bool { return n.canAnswer(slot) },
-		func(at time.Time, score float64) { n.won(slot, at, score) },
-		func() { n.wokeNow(slot) })
+		func(at time.Time, score float64, chimed time.Time) { n.wonOver(over, slot, at, score, chimed) },
+		func() { n.wokeNow(slot) }, lost, early)
+}
+
+// chimeAtOnce plays the wake sound for a wake word in slot that this device has just claimed, heard with
+// clarity, and says when, zero when it did not (#727). A faint one is not chimed for: if it wins, Home
+// Assistant is asked whether it heard the word too before anything sounds (won), and if it does not,
+// nothing ever does. What the voice feature leaves out is ChimeNow's.
+func (n *Nearest) chimeAtOnce(slot int, clarity float64) time.Time {
+	if n.chime == nil || isFaint(slot, clarity) {
+		return time.Time{}
+	}
+	return n.chime(slot)
+}
+
+// isFaint is whether a wake word in slot, heard with clarity, is asked about before it opens if this
+// device wins it (#503): under Confirm below nearest-device score, for the first wake word only.
+func isFaint(slot int, clarity float64) bool {
+	below := config.Get().Wake.OnHA.FaintBelow()
+	return below > 0 && slot == 0 && clarity < below
+}
+
+// cutOff is a wake word said over this device's own reply that another device heard clearly better
+// (#737): the turn there is the one somebody started, so this device's reply ends, as every
+// interrupting wake word ended it before such a word was claimed. Left playing, it talks over the
+// other device's turn. Only while a turn is still running here: one that has finished since has
+// nothing to end.
+func (n *Nearest) cutOff() {
+	if !n.busy() {
+		return
+	}
+	slog.Info("nearest device: another heard the wake word over this reply better, ending the reply")
+	n.cancel()
 }
 
 // WokeGated is Woke for a wake word whose turn may still be called off (detect's contest with a command
 // word): the claim goes out at once, as Woke's does, and gate decides whether the turn opens once this
 // device has won it, sending what was said since at from the history.
 func (n *Nearest) WokeGated(slot int, at time.Time, gate func(open func())) {
-	n.contend(n.wakeWord(slot), at,
+	over := n.busy()
+	// Lost over a reply, the reply ends as Woke's does, but through the gate too: a command word that
+	// beat the wake word here means it was not a wake word after all, and the reply goes on.
+	var lost func()
+	if over && n.claimsOver(true) {
+		lost = func() { gate(n.cutOff) }
+	}
+	// No sound before the gate: the command word may yet be what was said, and then nothing opens. The
+	// turn chimes as it opens, as it always has.
+	n.contend(n.wakeWord(slot), at, true,
 		func() bool { return n.canAnswer(slot) },
-		func(at time.Time, score float64) { gate(func() { n.won(slot, at, score) }) },
-		func() { gate(func() { n.woke(slot, at) }) })
+		func(at time.Time, score float64, _ time.Time) {
+			gate(func() { n.wonOver(over, slot, at, score, time.Time{}) })
+		},
+		func() { gate(func() { n.woke(slot, at) }) }, lost, nil)
 }
 
 // won is a wake word this device won, having heard it with score (pending.clarity). One under Confirm below
@@ -293,13 +449,117 @@ func (n *Nearest) WokeGated(slot int, at time.Time, gate func(open func())) {
 // model as somebody at the device, and far lower on how clearly it stood out here, while a person in
 // another room scores low here too, so it is asked about rather than dropped. Only the first wake word's:
 // Home Assistant is asked about that one alone. A word with nobody to compare with never gets here.
-func (n *Nearest) won(slot int, at time.Time, score float64) {
-	if below := config.Get().Wake.OnHA.FaintBelow(); below > 0 && slot == 0 && score < below {
-		slog.Info("nearest device: heard it faintly, asking home assistant", "score", round(score), "below", below)
-		n.faint(slot, at)
+// chimed is when its wake sound played as it was heard, zero if it did not: never for a faint one
+// (chimeAtOnce).
+func (n *Nearest) won(slot int, at time.Time, score float64, chimed time.Time) {
+	if isFaint(slot, score) {
+		slog.Info("nearest device: heard it faintly, asking home assistant", "score", round(score),
+			"below", config.Get().Wake.OnHA.FaintBelow())
+		n.faint(slot, at, score)
 		return
 	}
-	n.woke(slot, at)
+	n.wokeClear(slot, at, score, chimed)
+}
+
+// wonOver is won for a wake word claimed over a turn of this device's own (over: busy when it was
+// heard), which is never asked about: how clearly it stood out was measured over this device's own
+// reply, and a wake word that interrupts one has always opened at once. Nor did it chime as it was heard.
+func (n *Nearest) wonOver(over bool, slot int, at time.Time, score float64, chimed time.Time) {
+	if over {
+		n.wokeClear(slot, at, score, time.Time{})
+		return
+	}
+	n.won(slot, at, score, chimed)
+}
+
+// Confirmed is a wake this device was not sure of that Home Assistant then heard too (#685), heard at at
+// with clarity and mean, measured then. It takes part in the decision as a wake over the threshold does, claimed
+// only now that Home Assistant has heard it: a candidate it turned down never makes the device somebody
+// is talking to stand down. decide is told whether this device answers. Home Assistant has already
+// confirmed it, so a faint one is not asked about again (#503). claimed says the answer came of a claim,
+// clarity weighed against the others: only then is it the turn's to report (#727).
+func (n *Nearest) Confirmed(slot int, at time.Time, clarity, mean float64, settled func(confirmed bool), decide func(answer, claimed bool)) {
+	n.contendHeard(n.wakeWord(slot), at, clarity, finite(mean), true, true,
+		func() bool { return n.canAnswer(slot) },
+		func(time.Time, float64, time.Time) { decide(true, true) },
+		func() {
+			// Answered without a claim for the word (busy, unable, nobody to ask): the unsure claim
+			// is taken back, or a device that heard it for sure would wait unsureFor on it for nothing.
+			if settled != nil {
+				settled(false)
+			}
+			decide(true, false)
+		},
+		func() { decide(false, true) }, nil)
+}
+
+// PeerWake reports whether another device in the house has an active unsure claim or a Home Assistant-
+// confirmed claim for slot's wake word since from (#832). When Home Assistant confirms the first device to
+// ask, a second device that heard the same word clearly better may still be asking (or hit Home Assistant's
+// duplicate check): knowing the wake was a house peer's lets it join the nearest-device decision instead of
+// standing down on the order the questions reached Home Assistant.
+func (n *Nearest) PeerWake(slot int, from time.Time) (active, confirmed bool) {
+	if !n.open() {
+		return false, false
+	}
+	word := n.wakeWord(slot)
+	if word == "" {
+		return false, false
+	}
+	want := unsurePrefix + word
+	window := config.Get().Nearest.Window()
+	now := n.now()
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	for i, a := range n.others {
+		if a.at.Before(from) {
+			continue
+		}
+		if a.Word == word && a.Confirmed && !a.Withdrawn && now.Sub(a.at) < 2*window {
+			return true, true
+		}
+		if a.Word != want || a.Withdrawn || now.Sub(a.at) >= unsureFor {
+			continue
+		}
+		settled := false
+		for _, b := range n.others[i+1:] {
+			if b.From == a.From && (b.Word == word || b.Word == want && b.Withdrawn && b.Turn == a.Turn) {
+				settled = true
+				break
+			}
+		}
+		if !settled {
+			active = true
+		}
+	}
+	return active, false
+}
+
+// Asking is a wake this device was not sure of, being asked about now (#685), heard with clarity and
+// mean, NaN when it was not measured. The claim carries the mean, so a device that sees an older one's
+// unsure claim, which has none, knows early to weigh the word by score alone (bestSince). The
+// others are told with an unsure claim, so one that heard it for sure but less well waits for Home
+// Assistant's answer; settled, run when the question ends, takes the claim back unless Home Assistant
+// heard the word (confirmed), when the claim Confirmed makes stands in for it. Nil when nobody is told.
+func (n *Nearest) Asking(slot int, clarity, mean float64) (settled func(confirmed bool)) {
+	if !n.open() || !n.canAnswer(slot) {
+		return nil
+	}
+	peers := hearing(n.peers())
+	if len(peers) == 0 {
+		return nil
+	}
+	c := config.Get()
+	u := claim{From: c.Device.Name, Turn: newTurn(), Word: unsurePrefix + n.wakeWord(slot),
+		Score: clarity + float64(c.Nearest.Offset) + n.lead(true), Mean: finite(mean)}
+	n.tell(peers, u)
+	return func(confirmed bool) {
+		if confirmed {
+			return
+		}
+		u.Withdrawn = true
+		n.tell(peers, u)
+	}
 }
 
 // Answer is the same question for something other than a wake word, the next song word: of the devices
@@ -308,39 +568,171 @@ func (n *Nearest) won(slot int, at time.Time, score float64) {
 // after the window, and the others hear nothing of it. Word names what was said, so it is not taken for
 // a wake word or for another word.
 func (n *Nearest) Answer(word string, can func() bool, act func()) {
-	n.contend(word, n.now(), can, func(time.Time, float64) { act() }, act)
+	n.contend(word, n.now(), false, can, func(time.Time, float64, time.Time) { act() }, act, nil, nil)
 }
 
-// contend is the claim every word goes through. open runs after the window, with the time the word was
-// heard and this device's score for it, if this device is the nearest; now runs in its place when there
-// is nobody to ask. A turn that is already open is not claimed over.
-func (n *Nearest) contend(word string, at time.Time, can func() bool, open func(time.Time, float64), now func()) {
-	if !n.open() || n.busy() || !can() {
+// contend is the claim every word goes through; wake is whether it is a wake word. open runs after the
+// window, with the time the word was heard and this device's score for it, if this device is the
+// nearest; now runs in its place when there is nobody to ask. A turn that is already open is not
+// claimed over, but for a wake word that takes it over (claimsOver). lost, if not nil, runs when another
+// device has the word instead. early, if not nil, plays the wake sound once the word is claimed and says
+// when (#727), which open is then given; open's third argument is zero otherwise.
+func (n *Nearest) contend(word string, at time.Time, wake bool, can func() bool, open func(time.Time, float64, time.Time), now, lost func(), early func(clarity float64) time.Time) {
+	if n.passes(wake, can) {
 		now()
 		return
 	}
-	peers := hearing(n.peers())
+	n.contendHeard(word, at, n.score(), n.measured(wake), wake, false, can, open, now, lost, early)
+}
+
+// measured is this device's mean standout for a wake word's claim, or nil for any other word or when it is
+// not finite.
+func (n *Nearest) measured(wake bool) *float64 {
+	if !wake || n.mean == nil {
+		return nil
+	}
+	return finite(n.mean())
+}
+
+// finite is v, or nil when it is not a number a claim can carry.
+func finite(v float64) *float64 {
+	if math.IsNaN(v) || math.IsInf(v, 0) {
+		return nil
+	}
+	return &v
+}
+
+// passes is whether a word goes to its turn at once, without a claim: this device does not take part,
+// a turn of its own is running that the word does not take over, or it could not answer. The order is
+// the one the checks always had, so can, which may ask the voice feature, is asked last.
+func (n *Nearest) passes(wake bool, can func() bool) bool {
+	if why := n.closed(); why != "" {
+		n.skip(wake, why)
+		return true
+	}
+	if n.busy() && !n.claimsOver(wake) {
+		n.skip(wake, "a turn is running here")
+		return true
+	}
+	if !can() {
+		n.skip(wake, "this device could not answer it")
+		return true
+	}
+	return false
+}
+
+// closed is why claims are not made here, "" when they are (open).
+func (n *Nearest) closed() string {
+	n.mu.Lock()
+	on := n.enabled
+	n.mu.Unlock()
+	switch {
+	case !on:
+		return "nearest device answers is off"
+	case !n.hears():
+		return "this device has no microphones"
+	case config.Get().Home.HouseWord == "":
+		return "no house word"
+	}
+	return ""
+}
+
+// skip writes why a wake word went to its turn without a decision, when that is not why the last one
+// did (skipped). Only for wake words: another word (Answer) is acted on at once just as quietly as it
+// always was.
+func (n *Nearest) skip(wake bool, why string, args ...any) {
+	if !wake {
+		return
+	}
+	n.mu.Lock()
+	same := n.skipped == why
+	n.skipped = why
+	n.mu.Unlock()
+	if !same {
+		slog.Info("nearest device: answering at once, "+why, args...)
+	}
+}
+
+// lastPeerHeard is peersHeard's answer, zero without one.
+func (n *Nearest) lastPeerHeard() time.Time {
+	if n.peersHeard == nil {
+		return time.Time{}
+	}
+	return n.peersHeard()
+}
+
+// claimsOver is whether a word heard during a turn of this device's own is claimed all the same: a
+// wake word that takes the turn over, said while it is thinking or replying (#737). Opened at once, as
+// every word during a turn was, it was the one device not claiming it: the others heard no claim in
+// their window, the best of them answered however faintly it heard it, and by the time this device's
+// interrupted run had closed, Home Assistant had that turn and refused this one as a duplicate. A wake
+// word while listening is part of what is being said, and ignored, so it is still not claimed, and
+// neither is any other word.
+func (n *Nearest) claimsOver(wake bool) bool {
+	return wake && n.interrupting != nil && n.interrupting()
+}
+
+// contendHeard is contend with how clearly this device heard the word already measured, and its mean
+// standout, nil when it was not measured; confirmed marks a wake Home Assistant confirmed (#832); lost, if
+// not nil, runs when another device has it instead, and early, if not nil, chimes as the word is claimed.
+func (n *Nearest) contendHeard(word string, at time.Time, clarity float64, mean *float64, wake, confirmed bool, can func() bool, open func(time.Time, float64, time.Time), now, lost func(), early func(clarity float64) time.Time) {
+	if n.passes(wake, can) {
+		now()
+		return
+	}
+	all := n.peers()
+	peers := hearing(all)
 	if len(peers) == 0 {
+		// The others are found over mDNS (announce): a device whose looks stop hearing them forgets
+		// them all, and from then on answers every wake word at once, over the one somebody spoke to.
+		last := "never"
+		if t := n.lastPeerHeard(); !t.IsZero() {
+			last = n.now().Sub(t).Round(time.Second).String()
+		}
+		n.skip(wake, "no other devices known", "devices", len(all), "last_heard_ago", last)
 		now()
 		return
 	}
 
 	c := config.Get()
 	window := c.Nearest.Window()
-	clarity := n.score()
 	mine := &pending{
-		claim: claim{From: c.Device.Name, Turn: newTurn(), Word: word,
-			Score: clarity + float64(c.Nearest.Offset) + n.callBonus()},
+		claim: claim{From: c.Device.Name, Turn: newTurn(), Word: word, Confirmed: confirmed,
+			Score: clarity + float64(c.Nearest.Offset) + n.lead(wake), Mean: mean},
 		at:      at,
 		window:  window,
 		clarity: clarity,
+		peers:   len(peers),
+		lost:    lost,
 	}
 	n.mu.Lock()
+	prev := n.mine
 	n.mine = mine
+	n.skipped = ""
 	n.mu.Unlock()
 
 	n.fanout(peers, mine)
+	// The sound goes as the claim does (#727), but not for a repeat: a detector can fire again on the
+	// same words a second or two later (#661), and a device that lost the first, which has no turn to
+	// ignore it with, would chime again for nothing. It is claimed all the same, as before.
+	if early != nil && !repeats(prev, word, at) {
+		chimed := early(clarity)
+		n.mu.Lock()
+		mine.chimed = chimed
+		n.mu.Unlock()
+	}
 	n.after(window, func() { n.decide(word, mine, can, open) })
+}
+
+// repeats is whether a word heard at at is the same one as prev, this device's last claim: the same
+// word, within kept of it. A turn that claim opened here may have ended by then, quickly canceled, and
+// the word then opens its turn with its own sound, as before. Called without the lock: prev's word and
+// time never change once it is made.
+func repeats(prev *pending, word string, at time.Time) bool {
+	if prev == nil || prev.Word != word {
+		return false
+	}
+	return at.Sub(prev.at) < kept
 }
 
 // decide is the end of the window: the turn opens unless a claim heard since a window before the word
@@ -349,18 +741,22 @@ func (n *Nearest) contend(word string, at time.Time, can func() bool, open func(
 // Whether this device can still answer is asked again here: the window is long enough for Home Assistant
 // to go, or a call to start. One that cannot does not claim the word as answered, so a later device that
 // can is not told to stand down for it, and it is passed on all the same, to say so in the usual way.
-func (n *Nearest) decide(word string, mine *pending, can func() bool, open func(time.Time, float64)) {
+func (n *Nearest) decide(word string, mine *pending, can func() bool, open func(time.Time, float64, time.Time)) {
+	n.mu.Lock()
+	chimed := mine.chimed
+	n.mu.Unlock()
 	defer func() {
 		// Whatever went wrong here, the wake word is still somebody talking to a device.
 		if r := recover(); r != nil {
 			slog.Error("nearest device: deciding failed, answering", "panic", r)
-			open(mine.at, mine.clarity)
+			open(mine.at, mine.clarity, chimed)
 		}
 	}()
 
 	able := can()
-	var best arrived
-	var beaten, elsewhere, current bool
+	now := n.now()
+	var best, unsure arrived
+	var beaten, elsewhere, current, hold, first bool
 	func() {
 		n.mu.Lock()
 		defer n.mu.Unlock()
@@ -369,25 +765,62 @@ func (n *Nearest) decide(word string, mine *pending, can func() bool, open func(
 		}
 		best, beaten = n.bestSince(mine.at.Add(-mine.window), mine.claim)
 		elsewhere = mine.elsewhere
-		mine.answered = !beaten && !elsewhere && able
+		if !beaten && !elsewhere && able {
+			unsure, hold = n.unsureSince(mine.at.Add(-mine.window), mine.claim, now)
+			// However many unsure claims come, the wake word is held unsureFor at most in all: each new
+			// one would otherwise start the wait again, and a device that kept sending them (a broken
+			// one, or one that has lost track of its turns) would keep this one from ever answering.
+			if hold && !mine.held.IsZero() && now.Sub(mine.held) >= unsureFor {
+				hold = false
+			}
+			if hold {
+				first = mine.held.IsZero()
+				if first {
+					mine.held = now
+				}
+			}
+		}
+		mine.answered = !beaten && !elsewhere && able && !hold
+		if mine.answered && mine.answeredAt.IsZero() {
+			mine.answeredAt = now
+		}
 	}()
+	if current && hold {
+		if first {
+			slog.Info("nearest device: waiting on a device asking home assistant", "word", word,
+				"mine", round(mine.Score), "theirs", round(unsure.Score), "by", unsure.From)
+		}
+		n.after(heldPoll, func() { n.decide(word, mine, can, open) })
+		return
+	}
 	if !current {
+		if mine.lost != nil {
+			mine.lost()
+		}
 		return
 	}
 
 	switch {
 	case elsewhere:
-		slog.Info("nearest device: another had already answered", "word", word, "score", round(mine.Score))
+		slog.Info("nearest device: another had already answered", "word", word, "score", round(mine.Score),
+			"chimed_early", !chimed.IsZero())
+		if mine.lost != nil {
+			mine.lost()
+		}
 	case beaten:
 		slog.Info("nearest device: another heard it better", "word", word, "mine", round(mine.Score),
-			"theirs", round(best.Score), "by", best.From)
+			"theirs", round(best.Score), "by", best.From, "chimed_early", !chimed.IsZero())
+		if mine.lost != nil {
+			mine.lost()
+		}
 	case !able:
 		slog.Info("nearest device: could not answer after all, passing it on", "word", word)
-		open(mine.at, mine.clarity)
+		open(mine.at, mine.clarity, chimed)
 	default:
 		slog.Info("nearest device: answering", "word", word, "score", round(mine.Score), "clarity", round(mine.clarity),
-			"waited", n.now().Sub(mine.at).Round(time.Millisecond))
-		open(mine.at, mine.clarity)
+			"waited", now.Sub(mine.at).Round(time.Millisecond), "held", !mine.held.IsZero(), "peers", mine.peers,
+			"chimed_early", !chimed.IsZero())
+		open(mine.at, mine.clarity, chimed)
 	}
 }
 
@@ -397,32 +830,90 @@ func (n *Nearest) decide(word string, mine *pending, can func() bool, open func(
 // here, goes to the call.
 const onCallLead = 6
 
-func (n *Nearest) callBonus() float64 {
-	if n.onCall != nil && n.onCall() {
+// lead is what this device's claim for a word leads by: onCallLead on a call, and as much for a wake
+// word said over a turn of its own (claimsOver), which is most likely meant for the device that is
+// talking, as one said during a call is for the call. Its clarity is measured over its own reply too,
+// which buries the word. Both count once: the lead is to win a word heard about as well elsewhere,
+// never one heard clearly better. It goes into the claim's Score, so a device on an older release
+// weighs it as this one does, and every device still agrees on who answers.
+func (n *Nearest) lead(wake bool) float64 {
+	if n.onCall != nil && n.onCall() || n.claimsOver(wake) {
 		return onCallLead
 	}
 	return 0
 }
 
 // bestSince is the best claim from another device since from, and whether it beats mine. Called with
-// the lock held.
+// the lock held. The word is weighed by score alone (better) if any claim for it in the window has no
+// mean, an unsure one included: a device on an older release sends its confirmed claim late, after some
+// devices have decided, but its unsure claim early, so every device sees it in time and none switches
+// order partway through.
 func (n *Nearest) bestSince(from time.Time, mine claim) (arrived, bool) {
 	var best arrived
 	found := false
+	measured := mine.Mean != nil
+	unsure := unsurePrefix + mine.Word
+	for _, a := range n.others {
+		if !a.at.Before(from) && (a.Word == mine.Word || a.Word == unsure) {
+			measured = measured && a.Mean != nil
+		}
+	}
 	for _, a := range n.others {
 		if a.at.Before(from) || a.Word != mine.Word {
 			continue
 		}
-		if !found || better(a.claim, best.claim) {
+		if !found || better(a.claim, best.claim, measured) {
 			best, found = a, true
 		}
 	}
-	return best, found && better(best.claim, mine)
+	return best, found && better(best.claim, mine, measured)
 }
 
-// better is whether a heard the word better than b. A tie goes to the name that sorts first, so two
-// devices that tie still agree on one.
-func better(a, b claim) bool {
+// unsureSince is the best unsure claim from another device since from that beats mine and is still
+// waited on: neither withdrawn nor followed by that device's claim for the word itself, and younger
+// than unsureFor. Called with the lock held.
+func (n *Nearest) unsureSince(from time.Time, mine claim, now time.Time) (arrived, bool) {
+	want := unsurePrefix + mine.Word
+	var best arrived
+	found := false
+	for i, a := range n.others {
+		if a.at.Before(from) || a.Word != want || a.Withdrawn || now.Sub(a.at) >= unsureFor {
+			continue
+		}
+		settled := false
+		for _, b := range n.others[i+1:] {
+			if b.From == a.From && (b.Word == mine.Word || b.Word == want && b.Withdrawn && b.Turn == a.Turn) {
+				settled = true
+				break
+			}
+		}
+		if settled {
+			continue
+		}
+		c := a.claim
+		c.Word = mine.Word
+		if better(c, mine, false) && (!found || better(a.claim, best.claim, false)) {
+			best, found = a, true
+		}
+	}
+	return best, found
+}
+
+// better is whether a heard the word better than b. measured is whether every claim for the word in the
+// window carries its mean, decided for the whole contest rather than per pair, so an older device and a
+// newer one never split. Unmeasured, it is the score, then the name that sorts first. Measured, scores
+// rounded to the same dB are a near-tie, broken by the mean standout (steadier than the peak the score is
+// made of, and against each device's own floor, so a hotter mic or louder room does not win it), then
+// the exact score, then the name.
+func better(a, b claim, measured bool) bool {
+	if measured {
+		if ra, rb := math.Round(a.Score), math.Round(b.Score); ra != rb {
+			return ra > rb
+		}
+		if *a.Mean != *b.Mean {
+			return *a.Mean > *b.Mean
+		}
+	}
 	if a.Score != b.Score {
 		return a.Score > b.Score
 	}
@@ -440,19 +931,42 @@ func (n *Nearest) answeredElsewhere(mine *pending, by string) {
 // took is a claim that arrived from another device. It answers whether this device has already
 // answered the same wake word: a claim that comes after that, however much better, is too late, and the
 // device that sent it stands down.
+//
+// A detector can fire again on the same words a second or two later (#661), so the turn this device
+// opened keeps being claimed for as long as it lasts, up to kept: past the window alone, another device's
+// repeat found nobody to tell it the word was taken, and opened a second turn.
 func (n *Nearest) took(c claim) (answeredHere bool) {
+	busy := n.busy()
 	now := n.now()
-	n.mu.Lock()
-	defer n.mu.Unlock()
-	fresh := n.others[:0]
-	for _, a := range n.others {
-		if now.Sub(a.at) < kept {
-			fresh = append(fresh, a)
+	var notify func(string)
+	func() {
+		n.mu.Lock()
+		defer n.mu.Unlock()
+		fresh := n.others[:0]
+		for _, a := range n.others {
+			if now.Sub(a.at) < kept {
+				fresh = append(fresh, a)
+			}
 		}
+		n.others = append(fresh, arrived{claim: c, at: now})
+		if c.Confirmed && !c.Withdrawn && c.Word != "" {
+			notify = n.peerConfirmed
+		}
+		mine := n.mine
+		if mine == nil || !mine.answered || mine.Word != c.Word {
+			return
+		}
+		at := mine.answeredAt
+		if at.IsZero() {
+			at = mine.at
+		}
+		since := now.Sub(at)
+		answeredHere = since <= 2*mine.window || busy && now.Sub(mine.at) < kept
+	}()
+	if notify != nil && !answeredHere {
+		notify(c.Word)
 	}
-	n.others = append(fresh, arrived{claim: c, at: now})
-	mine := n.mine
-	return mine != nil && mine.answered && mine.Word == c.Word && now.Sub(mine.at) <= 2*mine.window
+	return answeredHere
 }
 
 func round(v float64) float64 { return float64(int(v*10+0.5)) / 10 }
@@ -529,12 +1043,38 @@ func warn(now time.Time, msg string, args ...any) {
 	}
 }
 
+// claimControl keeps claims in the house: announce's IsGlobalUnicast lets 100.64.0.0/10 and
+// fd7a:115c:a1e0::/48 through (including from a bridge record), and a claim signed with the house word
+// must not go out over a tailnet or to an upstream CGNAT peer. A home network numbered in 100.64.0.0/10
+// on one of this device's own non-tailnet interfaces is still let through, as web.Away lets it through.
+func claimControl(_, address string, _ syscall.RawConn) error {
+	if !web.FromTailnet(address) {
+		return nil
+	}
+	host, _, err := net.SplitHostPort(address)
+	if err != nil {
+		return err
+	}
+	ip, err := netip.ParseAddr(host)
+	if err != nil {
+		return err
+	}
+	ip = ip.Unmap()
+	_, nets := web.LocalNets()
+	for _, n := range nets {
+		if n.Contains(ip) {
+			return nil
+		}
+	}
+	return fmt.Errorf("nearest device: %s is a tailnet or CGNAT address, not on this network", host)
+}
+
 // client sends claims. Connections are kept between wakes, so the next claim does not wait on a new
 // one; the timeout is the longest window, after which a claim is of no use to anybody.
 var client = &http.Client{
 	Timeout: time.Duration(config.MaxNearestWindowMs) * time.Millisecond,
 	Transport: &http.Transport{
-		DialContext:         (&net.Dialer{Timeout: time.Duration(config.MaxNearestWindowMs) * time.Millisecond}).DialContext,
+		DialContext:         (&net.Dialer{Timeout: time.Duration(config.MaxNearestWindowMs) * time.Millisecond, Control: claimControl}).DialContext,
 		MaxIdleConnsPerHost: 1,
 		IdleConnTimeout:     10 * time.Minute,
 	},
@@ -578,3 +1118,7 @@ func post(p announce.Peer, c claim) (answeredThere bool) {
 	}
 	return false
 }
+
+// wordName is a wake word as the devices compare it (wakeword.SharedName): voice compares another
+// device's confirmed word with its own the same way.
+func wordName(id string) string { return wakeword.SharedName(id) }

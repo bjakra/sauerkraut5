@@ -73,6 +73,10 @@ type Ring struct {
 	// lit is a ring with a wake light, its own or a folded alarm's: the light stays at full while it
 	// rings and through its snooze (sunrise.go).
 	lit bool
+
+	// playing is a ring whose music is playing (wake.go): a snooze of it pauses the music, and its
+	// snooze resumes it. Under Alarms.mu.
+	playing bool
 }
 
 // folded is an alarm that joined a ring already sounding.
@@ -101,8 +105,11 @@ type Followed struct {
 type View struct {
 	Ringing *Ring
 	Next    *Upcoming
-	Snoozed []Upcoming
-	Local   []config.Alarm // by time of day
+	// NextAlarm is Next without the reminders, which are said rather than rung: the next alarm that will
+	// ring, a snooze included, as a bedside night clock shows it (#619).
+	NextAlarm *Upcoming
+	Snoozed   []Upcoming
+	Local     []config.Alarm // by time of day
 	// Skipped are the occurrences left out, so a caller showing a next time knows it is not one.
 	Skipped  []config.Skip
 	Followed []Followed
@@ -150,6 +157,8 @@ type Alarms struct {
 	sound     *esphome.Select
 	snoozeFor *esphome.Number
 	ringVol   *esphome.Number
+	// lightFor is the default Wake with light, in minutes before an alarm (Alarms.SunriseMinutes).
+	lightFor *esphome.Number
 
 	wake chan struct{}
 
@@ -236,6 +245,16 @@ func build() *Alarms {
 		Mode: esphome.NumberBox,
 	}
 	a.snoozeFor.OnCommand = func(v float32) { a.SetSnooze(int(v)) }
+	a.lightFor = &esphome.Number{
+		Base: esphome.Base{ObjectID: "wake_light_minutes", Name: "Wake light minutes", Icon: "mdi:weather-sunset-up", Category: esphome.CategoryConfig},
+		Min:  0, Max: float64(SunriseChoices[len(SunriseChoices)-1]), Step: 5, Unit: "min",
+		Mode: esphome.NumberBox,
+	}
+	a.lightFor.OnCommand = func(v float32) {
+		if err := a.SetSunriseDefault(int(v)); err != nil {
+			slog.Error("saving the wake light failed", "err", err)
+		}
+	}
 	a.ringVol = &esphome.Number{
 		Base: esphome.Base{ObjectID: "ring_volume", Name: "Ring volume", Icon: "mdi:bell-ring", Category: esphome.CategoryConfig},
 		Min:  0, Max: config.VolumeSteps, Step: 1,
@@ -249,7 +268,7 @@ func build() *Alarms {
 func (a *Alarms) Name() string { return "alarms" }
 
 func (a *Alarms) Entities() []esphome.Entity {
-	return []esphome.Entity{a.next, a.scheduled, a.allOn, a.stop, a.snooze, a.sound, a.words, a.rise, a.snoozeFor, a.ringVol, a.lightLevel, a.lightColor}
+	return []esphome.Entity{a.next, a.scheduled, a.allOn, a.stop, a.snooze, a.sound, a.words, a.rise, a.snoozeFor, a.ringVol, a.lightFor, a.lightLevel, a.lightColor}
 }
 
 func (a *Alarms) Restore(c config.Config) {
@@ -258,6 +277,7 @@ func (a *Alarms) Restore(c config.Config) {
 	a.words.Set(c.Alarms.Say.Label())
 	a.rise.Set(c.Alarms.Rise.Label())
 	a.snoozeFor.Set(float32(c.Alarms.Snooze()))
+	a.lightFor.Set(float32(max(c.Alarms.SunriseMinutes, 0)))
 	a.followHelpers(c.Alarms.Follow)
 
 	// The first start with a ring volume writes down the one it started from, so it stops following
@@ -353,6 +373,37 @@ func (a *Alarms) SetSnooze(minutes int) {
 	}
 	a.snoozeFor.Set(float32(minutes))
 	slog.Info("snooze length", "minutes", minutes)
+}
+
+// SunriseChoices are the default Wake with light's minutes, 0 for none, as the screen and the setup page
+// offer them.
+var SunriseChoices = []int{0, 5, 10, 15, 20, 30}
+
+// SetSunriseDefault sets the default Wake with light, in minutes before an alarm: the nearest of
+// SunriseChoices, the longer of two as near. The screen, the setup page and Home Assistant set it here.
+func (a *Alarms) SetSunriseDefault(minutes int) error {
+	near := SunriseChoices[0]
+	for _, m := range SunriseChoices {
+		if d, best := abs(m-minutes), abs(near-minutes); d < best || d == best && m > near {
+			near = m
+		}
+	}
+	if err := config.Set().Alarms().SunriseMinutes(near); err != nil {
+		a.lightFor.Set(float32(max(config.Get().Alarms.SunriseMinutes, 0)))
+		return err
+	}
+	a.lightFor.Set(float32(near))
+	slog.Info("wake light by default", "minutes", near)
+	a.poke()
+	a.Changed.Emit(struct{}{})
+	return nil
+}
+
+func abs(n int) int {
+	if n < 0 {
+		return -n
+	}
+	return n
 }
 
 // SetRingVolume sets how loud alarms and timers ring, and plays one round of the alarm sound at it
@@ -585,6 +636,7 @@ func (a *Alarms) fire(s source, now time.Time) {
 	// back. Written outside the lock: saving marshals and fsyncs the whole file.
 	spent := len(a.snoozed) != before
 	if a.ringing != nil {
+		into := a.ringing
 		a.ringing.folded = append(a.ringing.folded, folded{key: s.key, label: s.label, at: now})
 		a.ringing.lit = a.ringing.lit || lights(s)
 		a.mu.Unlock()
@@ -596,7 +648,7 @@ func (a *Alarms) fire(s source, now time.Time) {
 		ring.Again()
 		fireEvent("ringing", s.key, s.label, now)
 		if words := spokenNow(s.label, now); words != "" {
-			safe.Go("alarm words", func() { sayOverRing(words) })
+			safe.Go("alarm words", func() { a.sayOverRing(words, into) })
 		}
 		return
 	}
@@ -606,7 +658,15 @@ func (a *Alarms) fire(s source, now time.Time) {
 	// Started under the lock, so there is no moment where an alarm is ringing and Stop finds
 	// nothing to stop. The bell calls rang from its own goroutine, never from here.
 	rise := config.Get().Alarms.Rise.Duration()
-	a.silence = ring.StartRising("alarm", s.label, speaker.AlarmSound(a.Sound()), rise, a.rang)
+	if w := wakeOf(key); w.Music() {
+		// Music in place of the alarm sound (wake.go): a ring with no sound of its own, and the
+		// alarm sound after all if the music is not heard.
+		stop, sound := startQuiet("alarm", s.label, a.rang)
+		a.silence = stop
+		goWake(func() { a.playWake(r, w, rise, s.resume, sound) })
+	} else {
+		a.silence = ring.StartRising("alarm", s.label, speaker.AlarmSound(a.Sound()), rise, a.rang)
+	}
 	a.mu.Unlock()
 
 	if spent {
@@ -629,7 +689,7 @@ func (a *Alarms) fire(s source, now time.Time) {
 					return
 				}
 			}
-			sayOverRing(words)
+			a.sayOverRing(words, r)
 		})
 	}
 }
@@ -644,13 +704,24 @@ func lights(s source) bool { return s.sunrise > 0 || s.lit }
 const sayFor = 9 * time.Second
 
 // sayOverRing says an alarm's words (spoken), with the chime held back so they are heard. The ring's
-// first chime has already gone by then, which is what turns somebody's head; the words follow.
-func sayOverRing(words string) {
+// first chime still plays out (ring.Hold, not ring.Hush, which would cut it), since it is what turns
+// somebody's head; the words follow.
+//
+// Only while r is the ring: once it ends, a ring that starts within sayFor (the next alarm, a timer)
+// is somebody else's, and holding its chime back would hush it for nothing.
+func (a *Alarms) sayOverRing(words string, r *Ring) {
 	remind.Say(words)
-	for end := time.Now().Add(sayFor); time.Now().Before(end) && ring.IsSounding(); {
-		ring.Hush()
+	for end := time.Now().Add(sayFor); time.Now().Before(end) && ring.IsSounding() && a.isRinging(r); {
+		ring.Hold()
 		time.Sleep(ring.HushFor / 2)
 	}
+}
+
+// isRinging is whether r is still the ring sounding.
+func (a *Alarms) isRinging(r *Ring) bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.ringing == r
 }
 
 // rang is the bell telling the alarm its ring is over, however that came about.
@@ -834,7 +905,7 @@ func (a *Alarms) SnoozeFor(minutes int) bool {
 	r.snoozed = true
 	now := time.Now()
 	at := now.Add(time.Duration(minutes) * time.Minute).Truncate(time.Second)
-	a.snoozed = append(a.snoozed, source{key: "snooze:" + r.Key, label: r.Label, once: at, lit: r.lit})
+	a.snoozed = append(a.snoozed, source{key: "snooze:" + r.Key, label: r.Label, once: at, lit: r.lit, resume: r.playing})
 	a.lastSnooze = snoozeMade{made: now, until: at, minutes: minutes}
 	a.mu.Unlock()
 
@@ -862,8 +933,12 @@ func (a *Alarms) View(now time.Time) View {
 		v.Snoozed = append(v.Snoozed, Upcoming{Key: s.key, Label: s.label, At: s.once, Snoozed: true})
 	}
 	a.mu.Unlock()
-	if s, at, ok := soonest(a.sources(now), now); ok {
-		v.Next = &Upcoming{Key: s.key, Label: s.label, At: at, Snoozed: strings.HasPrefix(s.key, "snooze:")}
+	sources := a.sources(now)
+	if s, at, ok := soonest(sources, now); ok {
+		v.Next = &Upcoming{Key: s.key, Label: s.label, At: at, Snoozed: isSnooze(s)}
+	}
+	if s, at, ok := soonest(slices.DeleteFunc(sources, func(s source) bool { return s.remind }), now); ok {
+		v.NextAlarm = &Upcoming{Key: s.key, Label: s.label, At: at, Snoozed: isSnooze(s)}
 	}
 	return v
 }
@@ -1014,6 +1089,43 @@ func (a *Alarms) Put(al config.Alarm) error {
 	if err != nil {
 		return err
 	}
+	a.afterPut(al, wasOn)
+	return nil
+}
+
+// Update looks up an alarm by id, passes a copy to f, and saves the result under editMu so a
+// concurrent change (such as a one-off turning itself off as it rings) cannot be overwritten. It
+// returns an error when no alarm has id, and skips writing and notifications when f changes nothing.
+func (a *Alarms) Update(id string, f func(*config.Alarm)) error {
+	a.editMu.Lock()
+	list := config.Get().Alarms.List
+	i := slices.IndexFunc(list, func(x config.Alarm) bool { return x.ID == id })
+	if i < 0 {
+		a.editMu.Unlock()
+		return fmt.Errorf("alarms: no alarm %.64q on this device", id)
+	}
+	orig := list[i]
+	next := orig
+	next.RingOn = slices.Clone(orig.RingOn)
+	f(&next)
+	next.ID = orig.ID
+	if sameAlarm(orig, next) {
+		a.editMu.Unlock()
+		return nil
+	}
+	err := config.Set().Alarms().Put(next)
+	a.editMu.Unlock()
+	if err != nil {
+		return err
+	}
+	a.afterPut(next, orig.On)
+	return nil
+}
+
+// afterPut is the follow-up after an alarm is saved: turning every alarm back on when one is turned
+// on while AllOff is set, dropping a pending snooze and wake-light hold when one is turned off,
+// waking the scheduler, and notifying listeners.
+func (a *Alarms) afterPut(al config.Alarm, wasOn bool) {
 	if !wasOn {
 		a.allOnFor(al)
 	}
@@ -1023,7 +1135,23 @@ func (a *Alarms) Put(al config.Alarm) error {
 	}
 	a.poke()
 	a.Changed.Emit(struct{}{})
-	return nil
+}
+
+// sameAlarm reports whether two Alarm values carry the same fields.
+func sameAlarm(a, b config.Alarm) bool {
+	return a.ID == b.ID &&
+		a.Hour == b.Hour &&
+		a.Minute == b.Minute &&
+		a.Days == b.Days &&
+		a.Label == b.Label &&
+		a.On == b.On &&
+		a.Remind == b.Remind &&
+		slices.Equal(a.RingOn, b.RingOn) &&
+		a.Sunrise == b.Sunrise &&
+		a.Date == b.Date &&
+		a.Silent == b.Silent &&
+		a.LightOnly == b.LightOnly &&
+		a.Wake == b.Wake
 }
 
 // Delete removes an alarm set on the device, and its snooze with it, and the light it left up if it
@@ -1161,6 +1289,21 @@ func (a *Alarms) Actions() []*esphome.Action {
 			},
 		},
 		{
+			// What an alarm wakes with (#651), by its id from alarms_list: "alarm_sound", "radio: <station>"
+			// or "music_assistant: <favorite>". Its own action, as switching by id is: Home Assistant asks
+			// for every field an action has, and alarm_set with one more would break every automation
+			// that calls it.
+			Name: "alarm_wake_with",
+			Args: []esphome.Arg{{Name: "id", Type: esphome.ArgString}, {Name: "wake_with", Type: esphome.ArgString}},
+			Run: func(c esphome.Call) (any, error) {
+				w, err := a.ParseWake(c.String("wake_with"))
+				if err != nil {
+					return nil, err
+				}
+				return nil, a.SetWake(c.String("id"), w)
+			},
+		},
+		{
 			// For a voice automation: snooze the ringing alarm for what the sentence asks ("snooze for ten
 			// minutes"), stop a ringing timer, which cannot be put off, and say what was done. The device
 			// has usually done it already from what it heard, a moment before Home Assistant got here, so
@@ -1235,11 +1378,24 @@ func (a *Alarms) Actions() []*esphome.Action {
 			},
 		},
 		{
+			// alarm_update_id changes an existing alarm's time and/or on state by its id from
+			// alarms_list, keeping everything else (days, label, wake light, wake_with, and whether
+			// it is a reminder, silent or light-only) as it is.
+			Name: "alarm_update_id",
+			Args: []esphome.Arg{
+				{Name: "id", Type: esphome.ArgString},
+				{Name: "time", Type: esphome.ArgString},
+				{Name: "on", Type: esphome.ArgString},
+			},
+			Run: func(c esphome.Call) (any, error) {
+				return nil, a.updateByID(c.String("id"), c.String("time"), c.String("on"))
+			},
+		},
+		{
 			Name:    "alarms_list",
 			Answers: true,
 			Run: func(esphome.Call) (any, error) {
-				now := time.Now()
-				return listing(now, a.View(now), timer.Get().List(now)), nil
+				return a.Listing(time.Now()), nil
 			},
 		},
 		{
@@ -1378,36 +1534,87 @@ func (a *Alarms) switchByID(on bool, id string) error {
 	return a.switchFromHA(on, "", "", id)
 }
 
-// switchFromHA is alarm_turn_on and alarm_turn_off: it turns on or off the alarm id names, or with no
-// id every alarm at clock whose label matches (any label when label is blank).
-func (a *Alarms) switchFromHA(on bool, clock, label, id string) error {
-	id, label = strings.TrimSpace(id), strings.TrimSpace(label)
-	hour, minute := -1, -1
+// updateByID is alarm_update_id: it changes the time and/or on state of an existing alarm picked by
+// its id from alarms_list, leaving everything else (days, label, wake light, wake_with, and whether
+// it is a reminder, silent or light-only) as it is. Empty time or on leaves that field unchanged.
+// It never creates an alarm.
+func (a *Alarms) updateByID(id, clock, onStr string) error {
+	id = strings.TrimSpace(id)
 	if id == "" {
+		return errors.New("no alarm id: give one from alarms_list")
+	}
+	var (
+		hasTime      bool
+		hour, minute int
+	)
+	if clock = strings.TrimSpace(clock); clock != "" {
 		var err error
 		if hour, minute, err = parseClock(clock); err != nil {
 			return err
 		}
+		hasTime = true
+	}
+	var hasOn, on bool
+	switch strings.ToLower(strings.TrimSpace(onStr)) {
+	case "":
+	case "true", "on":
+		hasOn, on = true, true
+	case "false", "off":
+		hasOn, on = true, false
+	default:
+		return fmt.Errorf("alarms: %q is not true or false", onStr)
+	}
+	var (
+		changed bool
+		after   config.Alarm
+	)
+	err := a.Update(id, func(al *config.Alarm) {
+		before := *al
+		if hasTime {
+			al.Hour, al.Minute = hour, minute
+		}
+		if hasOn {
+			al.On = on
+		}
+		changed = al.Hour != before.Hour || al.Minute != before.Minute || al.On != before.On
+		after = *al
+	})
+	if err != nil {
+		return err
+	}
+	if changed {
+		slog.Info("alarm updated from home assistant", "id", id,
+			"time", fmt.Sprintf("%02d:%02d", after.Hour, after.Minute), "on", after.On)
+	}
+	return nil
+}
+
+// switchFromHA is alarm_turn_on and alarm_turn_off: it turns on or off the alarm id names, or with no
+// id every alarm at clock whose label matches (any label when label is blank).
+func (a *Alarms) switchFromHA(on bool, clock, label, id string) error {
+	id, label = strings.TrimSpace(id), strings.TrimSpace(label)
+	if id != "" {
+		if err := a.Update(id, func(al *config.Alarm) { al.On = on }); err != nil {
+			return err
+		}
+		slog.Info("alarms switched from home assistant", "on", on, "count", 1)
+		return nil
+	}
+	hour, minute, err := parseClock(clock)
+	if err != nil {
+		return err
 	}
 	n := 0
 	for _, al := range config.Get().Alarms.List {
-		if id != "" && al.ID != id ||
-			id == "" && (al.Remind || al.Hour != hour || al.Minute != minute || label != "" && !strings.EqualFold(al.Label, label)) {
+		if al.Remind || al.Hour != hour || al.Minute != minute || label != "" && !strings.EqualFold(al.Label, label) {
 			continue
 		}
 		n++
-		if al.On == on {
-			continue
-		}
-		al.On = on
-		if err := a.Put(al); err != nil {
+		if err := a.Update(al.ID, func(x *config.Alarm) { x.On = on }); err != nil {
 			return err
 		}
 	}
-	switch {
-	case n == 0 && id != "":
-		return fmt.Errorf("alarms: no alarm %.64q on this device", id)
-	case n == 0:
+	if n == 0 {
 		return fmt.Errorf("alarms: none at %d:%02d", hour, minute)
 	}
 	slog.Info("alarms switched from home assistant", "on", on, "count", n)
@@ -1431,4 +1638,13 @@ func (a *Alarms) deleteFromHA(id string, timers []timer.Countdown) error {
 	}
 	slog.Info("alarm deleted from home assistant", "id", id)
 	return nil
+}
+
+// Listing is everything on the device that will or might ring, as alarms_list answers Home Assistant.
+func (a *Alarms) Listing(now time.Time) Listing {
+	var rung *timer.Rung
+	if r, ok := timer.Get().RingingNow(); ok {
+		rung = &r
+	}
+	return listing(now, a.View(now), timer.Get().List(now), rung)
 }

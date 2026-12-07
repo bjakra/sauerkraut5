@@ -7,7 +7,7 @@ anybody's router.
 
 Every Echo Show, Echo Spot and Skylight image carries Tailscale, off until you give it a key. If you run
 your own [Headscale](https://headscale.net) server, the device can join that instead: see
-[Your own Headscale](#your-own-headscale). If you use NetBird, see [NetBird](netbird.md). It needs
+[Your own Headscale](#your-own-headscale). If you use NetBird, see [NetBird](netbird.md): it is an add-on now. It needs
 the device's 64-bit kernel: an Echo Show 8 2nd gen still on Amazon's kernel doesn't offer it. The Echo
 Dots don't carry it: they stay in the house.
 
@@ -43,7 +43,7 @@ Do this while the device is still at home, where you can stand at it.
    (add the tag to your access rules first, below). A tagged device doesn't expire off the tailnet, so
    it stays on until you remove it in the admin console.
 3. **Give the device the key.** Either:
-   - the setup page: **Connections → Tailscale**, paste the key, **Join**. The setup page is plain
+   - the setup page: **Network → Tailscale**, paste the key, **Join**. The setup page is plain
      HTTP on your home network, which is one more reason for a single-use key; or
    - Home Assistant: the [`tailscale_login` action](actions.md#join-a-tailnet).
 
@@ -55,7 +55,16 @@ Do this while the device is still at home, where you can stand at it.
    Devices & services → ESPHome**, add the device with its tailnet name (`kitchen`, or
    `kitchen.your-tailnet.ts.net`) and the same encryption key. Remove the old entry that used its
    home address.
-5. **Take it where it goes,** and set up the Wi-Fi there on the device's own Wi-Fi page. That's all
+5. **Point the device's own Home Assistant address at the tailnet too.** Step 4 lets Home Assistant
+   reach the device (port 6053: entities, actions, voice and camera), while features the device
+   fetches from Home Assistant itself (photos, wallpapers, weather forecasts, calendars and Home
+   Assistant cameras) go the other way, using the Home Assistant URL stored on the device. If that
+   URL is still a home LAN address (`http://192.168.x.y:8123` or `http://homeassistant.local:8123`),
+   it won't resolve once the device is away. Set it to Home Assistant's tailnet address or MagicDNS
+   name (`http://100.x.y.z:8123` or `http://homeassistant.your-tailnet.ts.net:8123`) using
+   **Connect to Home Assistant** on the setup page or the [`home_assistant` action](actions.md), and
+   allow `tag:techo5` to reach `tag:homeassistant` on `tcp:8123` in your [access rules](#access-rules).
+6. **Take it where it goes,** and set up the Wi-Fi there on the device's own Wi-Fi page. That's all
    anyone there has to do: it rejoins the tailnet by itself.
 
 The **Tailscale** switch, in Home Assistant and on the screen, stops it and starts it again; stopped,
@@ -80,7 +89,7 @@ with these differences:
    Keys from Headscale 0.28 and later start `hskey-auth-`; older ones are a long run of letters and
    digits. Both work.
 3. **Give the device the key and the server's address.** Either:
-   - the setup page: **Connections → Tailscale**, paste the key, type the server's address
+   - the setup page: **Network → Tailscale**, paste the key, type the server's address
      (`https://headscale.example.com`) in **Headscale server**, **Join**; or
    - Home Assistant: the [`headscale_login` action](actions.md#join-a-headscale-tailnet).
 
@@ -95,7 +104,8 @@ page also names the Headscale the device is on.
 
 ## Remote setup
 
-The setup page normally needs a press on the device. For a device nobody can stand at:
+The setup page normally needs a press on the device, or **Let in from Home Assistant** for a browser on
+the device's home network ([setup.md](setup.md#the-setup-page)). For a device in another home:
 
 1. Turn on **Remote setup** in Home Assistant. It opens the setup page and lets the tailnet reach it,
    for this opening of the page only. It needs an API encryption key.
@@ -122,8 +132,9 @@ nothing. Then adjust to taste:
     "tag:homeassistant": ["autogroup:admin"]
   },
   "grants": [
-    {"src": ["tag:homeassistant"], "dst": ["tag:techo5"], "ip": ["tcp:6053"]},
-    {"src": ["autogroup:admin"],   "dst": ["tag:techo5"], "ip": ["tcp:8181", "tcp:22"]}
+    {"src": ["tag:homeassistant"], "dst": ["tag:techo5"],        "ip": ["tcp:6053"]},
+    {"src": ["tag:techo5"],        "dst": ["tag:homeassistant"], "ip": ["tcp:8123"]},
+    {"src": ["autogroup:admin"],   "dst": ["tag:techo5"],        "ip": ["tcp:8181", "tcp:22"]}
   ]
 }
 ```

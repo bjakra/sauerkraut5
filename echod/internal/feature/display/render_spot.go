@@ -17,6 +17,7 @@ import (
 	"github.com/HuskerMinion/techo5/echod/internal/feature/announce"
 	"github.com/HuskerMinion/techo5/echod/internal/feature/dashboard"
 	"github.com/HuskerMinion/techo5/echod/internal/feature/home"
+	"github.com/HuskerMinion/techo5/echod/internal/feature/houseword"
 	"github.com/HuskerMinion/techo5/echod/internal/feature/notify"
 	"github.com/HuskerMinion/techo5/echod/internal/feature/phone"
 	"github.com/HuskerMinion/techo5/echod/internal/feature/remind"
@@ -56,8 +57,8 @@ var (
 // ampmGap is the space between the time and its AM/PM.
 const ampmGap = 10
 
-// timeLine draws the time centered on the face at baseline, with its AM/PM beside it in the accent
-// the way the Show sets it; on a 24-hour clock the time stands alone. At a large text size the two
+// timeLine draws the time centered on the face at baseline, with its AM/PM beside it in the time's
+// own color (the Spot's colors cannot be chosen, and a red AM/PM by a white time read as a mistake); on a 24-hour clock the time stands alone. At a large text size the two
 // move left together as far as it takes to keep the AM/PM on the face.
 func (r *roundRenderer) timeLine(now time.Time, baseline int) {
 	hm, s := clockHM(now), clockSuffix(now)
@@ -65,7 +66,7 @@ func (r *roundRenderer) timeLine(now time.Time, baseline int) {
 	x := center - hw/2
 	if s != "" {
 		x -= max(0, x+hw+ampmGap+r.width(r.title, s)-(2*center-ampmEdge))
-		r.text(r.title, s, x+hw+ampmGap, baseline, colAccent)
+		r.text(r.title, s, x+hw+ampmGap, baseline, colText)
 	}
 	r.text(r.clock, hm, x, baseline, colText)
 }
@@ -74,6 +75,13 @@ func (r *roundRenderer) timeLine(now time.Time, baseline int) {
 const ampmEdge = 48
 
 type roundScene struct {
+	// addonPage is an add-on's page, when one is up and nothing more pressing is; addonCard the newest
+	// add-on's card over the clock face or the night clock (addon_screen_spot.go).
+	addonPage *addonPageView
+	addonCard *addonCardView
+
+	// notifyPulse is how strongly a ringing critical notification pulses red (notifyPulse), 0 for none.
+	notifyPulse float64
 	// firstRunUp is first run still to do (firstrun_spot.go), and firstRun the step it shows.
 	firstRunUp bool
 	firstRun   firstRunView
@@ -90,13 +98,15 @@ type roundScene struct {
 	now          time.Time
 	phase        string // idle, listening, thinking, replying, lingering
 	heard, reply string
+	failed       string  // why the request failed, while its line lingers in the answer's place (turn_failed.go)
 	said         float64 // how much of the reply the voice has said, 0 to 1 (voice.Spoken)
 	eq           *eqView // a turn's picture, when turns are drawn as the wave or the bars
 	cue          string  // a turn's phase, when turns are a cue over the face and phase is idle (turn_cue.go)
 	muted        bool
-	mutedSubtle  bool // the muted ring drawn thin and dim (mutering_spot.go)
-	noIdleRing   bool // no gray track while nothing else is on the rim (rimdot_spot.go)
-	listening    bool // the room is being listened to in a browser (feature/babymon)
+	mutedSubtle  bool   // the muted ring drawn thin and dim (mutering_spot.go)
+	linkDown     string // what the device has lost, its Wi-Fi or Home Assistant, for the clock faces to say (link_status.go)
+	noIdleRing   bool   // no gray track while nothing else is on the rim (rimdot_spot.go)
+	listening    bool   // the room is being listened to in a browser (feature/babymon)
 	playing      bool
 	paused       bool
 	volume       int
@@ -161,13 +171,16 @@ type roundScene struct {
 	// phoneReady is whether the phone is signed in, houseReady whether this device has a house word;
 	// callButton is the face's Call button switched on; contacts are who Call lists (while it is open),
 	// contactCount how many there are.
-	phoneReady   bool
-	contacts     []phone.Callee
-	sky          skyFx // the weather face's sky moving (weatherfx.go)
-	houseReady   bool
-	callButton   bool
-	contactCount int
-	contactTop   int // the first contact shown
+	phoneReady      bool
+	contacts        []phone.Callee
+	sky             skyFx // the weather face's sky moving (weatherfx.go)
+	sunRise, sunSet time.Time
+	sunOK           bool
+	sunPlaced       bool
+	houseReady      bool
+	callButton      bool
+	contactCount    int
+	contactTop      int // the first contact shown
 
 	// slideshow is Background mode's current photo, drawn under the clock face in place of the flat
 	// background. slideshowScreensaver is Screensaver mode's, taking the whole face; slideshowOverlay
@@ -175,10 +188,18 @@ type roundScene struct {
 	slideshow            *image.RGBA
 	slideshowScreensaver *image.RGBA
 	slideshowOverlay     string
+	// slideshowClockAt is where the clock sits (config.Slideshow.OverlayAt); the photo's date and place go to
+	// the other side (#573).
+	slideshowClockAt string
 	// slideshowCaptions are when and where the screensaver's photo was taken, to write over it.
 	slideshowCaptions []home.PhotoCaption
 	// saverWeather puts the weather with the screensaver's clock (#502).
 	saverWeather bool
+	// saverCountdown draws how much of the photo's time has gone, saverDone of it (#656).
+	saverCountdown bool
+	saverDone      float64
+	// saverStep is how often the countdown has moved far enough to be drawn again (countdownStep).
+	saverStep time.Duration
 
 	// slideshowTrouble is why the slideshow has no photo, once it has given up looking.
 	slideshowTrouble string
@@ -217,9 +238,15 @@ type roundScene struct {
 	// setupAsking is the setup page asking something of whoever is at the device: a browser waiting to
 	// be let in, or takes of a word to start or a recording of them running (takes, when nobody is
 	// waiting to be let in). Said on the face so that a request for a press is never something only the
-	// browser knows about.
+	// browser knows about. join is an offer of the house word waiting for an answer here
+	// (feature/houseword), when no browser is waiting to be let in.
 	setupAsking bool
 	takes       takes.Card
+	join        houseword.Ask
+
+	// portal is the sign-in page of a hotel's or guest network while it is up (portal_spot.go), under
+	// a browser's question and over everything after it.
+	portal *portalView
 
 	// sunrise is how far the light before an alarm has come, 0 to 1, and sunriseFace whether the sun
 	// is drawn with a face on it.
@@ -249,18 +276,31 @@ type roundScene struct {
 	showVideo     bool
 	videoLive     bool
 	videoControls bool
+	videoSeek     seekView
+	videoFit      bool
 	showVideoAsk  bool
 	videoAsk      videoAsk
+
+	// press is a finger on the face, shown on what it is on (press.go).
+	press pressView
+
+	// volTarget is what Now Playing's volume ring sets (modeMusicVolume, volume_spot.go).
+	volTarget volumeTarget
 }
 
 type roundRenderer struct {
 	nightBuf                         *image.RGBA // the night layer kept between frames (nightLayerFor)
 	paint                                        // the canvas, and the settings screen's tap zones
+	addon                            addonDrawn  // the add-on page's and card's layouts, and where they were drawn
+	squeeze                          *image.RGBA // a face drawn whole before it is drawn smaller over an add-on's card
 	callDrawn                        bool        // the frame last drawn has the Call button on it; for taps
 	clock, title, body, small, label font.Face
 	tiny                             font.Face
 	mid                              font.Face // the screensaver's Medium clock, between small and clock
 
+	// secrets is where the frame last drawn showed the hotspot's password and its code, covered in
+	// screenshots (portal_spot.go); under zmu.
+	secrets []image.Rectangle
 	// reminderMax is how far a reminder's words could scroll in the frame last drawn; under zmu.
 	reminderMax int
 	// alertPillAt is where an alert pill was drawn in the frame last drawn, for a tap, and alertMax how
@@ -300,10 +340,15 @@ type roundRenderer struct {
 	nixie nixieTubes
 	// figures is the Stack and Overlap styles' figures, likewise (figures.go).
 	figures figureShapes
+	// driftCanvas is the spare canvas a clock face is drawn on to move it a few pixels
+	// (clock_drift_spot.go), kept between frames.
+	driftCanvas *image.RGBA
 	// videoZones are the video face's controls as last drawn, under zmu, and videoOver what of the
 	// canvas goes over the picture (render_video_spot.go).
-	videoZones []image.Rectangle
+	videoZones []videoZone
 	videoOver  image.Rectangle
+	// seekBars is the video's bar to seek on, as the Show's renderer has it (seekbar.go).
+	seekBars seekBars
 }
 
 func newRoundRenderer(dst *image.RGBA) *roundRenderer {
@@ -343,12 +388,21 @@ func (r *roundRenderer) useFont() {
 
 func (r *roundRenderer) draw(s roundScene) {
 	r.useFont()
+	r.press = s.press
+	// The video's bar to seek on is only one this frame draws, from when it is done (seekbar.go).
+	r.seekBars.begin()
+	defer r.seekBars.publish()
 	defer r.listeningDot(s) // over everything, however the frame ends
 	if !(s.menuOpen && s.menuMode == modeWeather && s.radarOn) {
 		r.shapes = alertOverlay{} // kept only while the rain map is up
 	}
 	r.videoOver = image.Rectangle{}
 	r.setCaptionsAt(image.Rectangle{}) // until a frame draws them (render_cue_spot.go)
+	// Where an add-on's page or card was is nothing to tap once something else is drawn there.
+	r.addonForget(&r.addon, s.addonPage == nil, s.addonCard == nil)
+	r.zmu.Lock()
+	r.secrets = r.secrets[:0]
+	r.zmu.Unlock()
 	// A video is over everything it is not covered by (video_spot.go decides which): the picture is
 	// the face, with no rim.
 	if s.showVideo {
@@ -373,6 +427,7 @@ func (r *roundRenderer) draw(s roundScene) {
 	// The red night clock is the whole face: nothing else, not even the rim, is drawn over it.
 	if s.nightClockFace() {
 		r.nightFace(s)
+		r.addonCardSpot(s)
 		return
 	}
 
@@ -398,11 +453,18 @@ func (r *roundRenderer) draw(s roundScene) {
 		return
 	}
 	if s.setupAsking {
-		if s.takes.Up() {
+		switch {
+		case s.takes.Up():
 			r.takesFace(s)
-		} else {
+		case s.join.Up():
+			r.joinFace(s)
+		default:
 			r.setupAskFace(s)
 		}
+		return
+	}
+	if s.portal != nil {
+		r.portalFaceSpot(s)
 		return
 	}
 	if s.showVideoAsk {
@@ -417,6 +479,12 @@ func (r *roundRenderer) draw(s roundScene) {
 	// has no corner to put them in. Under a call and under a ringing alarm, which wait on somebody.
 	if s.announceRecording {
 		r.recordingFace(s)
+		return
+	}
+	// A critical notification over a reminder and an announcement: it rings until it is answered, and
+	// its face is how. A camera view is still over it, as over any notification.
+	if s.showNotification && s.notification.Critical && !s.showCamera {
+		r.notifyFace(s)
 		return
 	}
 	// A reminder over an announcement: it was set for now, for somebody here, and it stays until it
@@ -445,6 +513,12 @@ func (r *roundRenderer) draw(s roundScene) {
 		r.sheetFace(s)
 		return
 	}
+	if s.addonPage != nil {
+		r.addonPageSpot(s)
+		return
+	}
+	// Under the ring menu a finger is on the menu, not on the face it dims.
+	r.press.on = s.press.on && !s.menuOpen
 	r.rim(s)
 	switch {
 	case s.showCamera && !s.showVolume:
@@ -477,13 +551,19 @@ func (r *roundRenderer) draw(s roundScene) {
 			r.slideshowBackground(s.slideshow)
 			r.artWeather(s)
 		}
-		r.readableOver(s.slideshow, colBackground, slideshowWash, func() { r.clockFace(s) })
+		// The face wanders a few pixels against image retention (clock_drift_spot.go); the Call button,
+		// drawn after it, stays put.
+		r.drifted(spotClockDrift(s.now, s.callButton && !s.menuOpen && s.phase == "idle"), func() {
+			r.readableOver(s.slideshow, colBackground, slideshowWash, func() { r.clockFace(s) })
+		})
 		if s.callButton && !s.menuOpen && s.phase == "idle" {
 			r.callButtonFace()
 			r.callDrawn = true
 		}
+		r.addonCardSpot(s)
 	}
 	if s.menuOpen {
+		r.press.on = s.press.on
 		r.menu(s)
 	}
 	if s.cameraLive {
@@ -519,6 +599,10 @@ func (r *roundRenderer) rim(s roundScene) {
 	switch {
 	case s.muted:
 		r.mutedRim(s.mutedSubtle)
+	case s.failed != "":
+		// A request that failed: the whole rim in the mute's red, the one color on it that says
+		// something is wrong, around the line that says what (failedWords).
+		r.arc(rimIn, rimOut, 0, 2*math.Pi, colMuted)
 	case phase == "listening":
 		pulse := 0.55 + 0.45*math.Sin(float64(s.now.UnixMilli())/180)
 		r.arc(rimIn, rimOut, 0, 2*math.Pi, fade(colListening, pulse))
@@ -546,6 +630,18 @@ func (r *roundRenderer) rim(s roundScene) {
 
 func (r *roundRenderer) clockFace(s roundScene) {
 	defer r.styleNameTag(s)
+	// An add-on's card along the foot of the face: the classic face moves its time and date up clear of
+	// it (classicClockFace); every other face, laid out for the whole circle, is drawn whole and smaller
+	// above the card (addonSqueezed), so nothing of it is under the card.
+	if top := r.addonCardTop(s); top > 0 && (s.style.style() != styleClassic || (clockAtFoot() && footStyle(s.style.style()))) {
+		r.addonSqueezed(top-10, func() { r.clockFaceWhole(s) })
+		return
+	}
+	r.clockFaceWhole(s)
+}
+
+// clockFaceWhole is the clock face in the style in force, laid out for the whole circle.
+func (r *roundRenderer) clockFaceWhole(s roundScene) {
 	if style := s.style.style(); clockAtFoot() && footStyle(style) {
 		r.footClockFace(s, style)
 		return
@@ -561,8 +657,18 @@ func (r *roundRenderer) clockFace(s roundScene) {
 func (r *roundRenderer) classicClockFace(s roundScene) {
 	now := s.now
 	r.alertPill(s.alerts.Here, clockPillY)
-	r.timeLine(now, 240)
-	r.centered(r.small, locale.LongDate(now, screenLang()), 290, colDim)
+	// An add-on's card along the foot of the face: the time and the date move up clear of it, and the
+	// lines that go under the date (the weather, a timer, a missed call) wait under the card.
+	up, under := 0, true
+	if top := r.addonCardTop(s); top > 0 {
+		up, under = max(0, 290+14-top), false
+	}
+	r.timeLine(now, 240-up)
+	r.centered(r.small, locale.LongDate(now, screenLang()), 290-up, colDim)
+	if !under {
+		r.statusWord(s, 118)
+		return
+	}
 
 	line := 332
 	if weatherLine(s.weather) != "" {
@@ -571,7 +677,7 @@ func (r *roundRenderer) classicClockFace(s roundScene) {
 	}
 	if len(s.timers) > 0 {
 		t := s.timers[0]
-		r.centered(r.body, "Timer "+clockDuration(t.Left), line, colTimer)
+		r.centered(r.body, fmt.Sprintf(tr("timer_left_s"), clockDuration(t.Left)), line, colTimer)
 		line += 34
 	}
 	if s.missed != "" {
@@ -581,18 +687,7 @@ func (r *roundRenderer) classicClockFace(s roundScene) {
 	if s.slideshowTrouble != "" {
 		r.centered(r.small, s.slideshowTrouble, line, colDim)
 	}
-	switch {
-	case s.setupAsking:
-		r.centered(r.label, tr("a_browser_is_asking"), 118, colMuted)
-	case s.muted:
-		r.centered(r.label, tr("microphone_off"), 118, colMuted)
-	case s.btPairing:
-		r.centered(r.label, tr("bluetooth_pairing"), 118, colBluetooth)
-	case s.playing:
-		r.centered(r.label, tr("ui_playing"), 118, colDim)
-	case s.paused:
-		r.centered(r.label, tr("ui_paused"), 118, colDim)
-	}
+	r.statusWord(s, 118)
 }
 
 func (r *roundRenderer) conversation(s roundScene) {
@@ -612,9 +707,23 @@ func (r *roundRenderer) conversation(s roundScene) {
 		y = r.paragraph(r.body, s.heard, y, colDim, 3)
 		y += 12
 	}
+	if s.failed != "" {
+		if s.heard == "" {
+			y = 226 // alone on the face: in its middle
+		}
+		r.failedWords(s, y)
+		return
+	}
 	if s.reply != "" && (s.phase == "replying" || s.phase == "lingering") {
 		r.replyParagraph(r.body, s.reply, y, colText, 5, s.said)
 	}
+}
+
+// failedWords is why a request failed, in the answer's place from baseline y down: in the timer's
+// amber, as what the device has lost is said on the clock (statusWord), and two lines at the most.
+// It returns the baseline after the last line.
+func (r *roundRenderer) failedWords(s roundScene, y int) int {
+	return r.paragraph(r.body, failedLine(s.failed), y, colTimer, 2)
 }
 
 func (r *roundRenderer) volume(s roundScene) {
@@ -627,7 +736,7 @@ func (r *roundRenderer) volume(s roundScene) {
 	r.arc(170, 190, from, from+span, colTrack)
 	r.arc(170, 190, from, from+span*frac, colListening)
 	r.centered(r.clock, fmt.Sprintf("%d", s.volume), 270, colText)
-	r.centered(r.small, "VOLUME", 320, colDim)
+	r.centered(r.small, tr("volume_caps"), 320, colDim)
 }
 
 // arc fills the ring between radii r0 and r1 from angle a0 to a1, clockwise from straight up, with

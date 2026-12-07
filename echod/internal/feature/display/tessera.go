@@ -13,8 +13,6 @@ import (
 	"strings"
 	"time"
 
-	"golang.org/x/image/font"
-
 	"github.com/HuskerMinion/techo5/echod/internal/config"
 	"github.com/HuskerMinion/techo5/echod/internal/feature/dashboard"
 	"github.com/HuskerMinion/techo5/echod/internal/feature/home"
@@ -40,7 +38,7 @@ import (
 // Sizes, in the Show 5's pixels as the rest of the package's are.
 const (
 	tessBarH  = 64 // the top bar
-	tessDotsH = 30 // the strip of page dots
+	tessDotsH = 44 // the strip of page dots and arrows
 	tessDot   = 10 // a dot's size
 )
 
@@ -203,9 +201,9 @@ func (r *paint) tesseraPage(v tessera.View, on bool, page int, adj dashAdjusting
 	fillCanvas(r.dst, pal.bg)
 	fc := r.faces()
 	if !on || len(v.Pages) == 0 {
-		msg := "Waiting for a layout from Tessera. Add tiles for this screen in the Tessera add-on."
+		msg := tr("ui_tess_waiting")
 		if !on {
-			msg = "Turn on Tessera screen in Home Assistant to show the layout the Tessera add-on sends."
+			msg = tr("ui_tess_turn_on")
 		}
 		lines := r.wrapLines(fc.label, msg, r.w*2/3)
 		y := r.h/2 - len(lines)*r.s(36)/2
@@ -273,7 +271,7 @@ func (r *paint) tesseraPage(v tessera.View, on bool, page int, adj dashAdjusting
 		dot, gap := r.s(tessDot), r.s(14)
 		w := len(shown)*dot + (len(shown)-1)*gap
 		dx := (r.w - w) / 2
-		cy := r.h - foot/2 - r.s(2)
+		cy := r.h - foot/2 + r.s(2)
 		for k, i := range shown {
 			c := lerp(pal.bg, pal.sub, 0.55)
 			if i == page {
@@ -283,6 +281,23 @@ func (r *paint) tesseraPage(v tessera.View, on bool, page int, adj dashAdjusting
 			r.roundFill(at, float64(dot)/2, c, c)
 			zones = append(zones, dashTile{r: at.Inset(-gap / 2).Union(image.Rect(at.Min.X-gap/2, r.h-foot, at.Max.X+gap/2, r.h)), page: i + 1})
 		}
+		btnW, btnH, arrowGap := r.s(48), r.s(32), r.s(18)
+		drawArrow := func(pill, hit image.Rectangle, icon, ctl string, step int) {
+			target, ok := turnPage(v, page, step)
+			fill, ink := lerp(pal.bg, pal.card, 0.45), lerp(pal.bg, pal.sub, 0.5)
+			if ok {
+				fill, ink = r.pressTinted(r.press.on && r.press.at.In(hit), pal.card, pal.text), pal.text
+			} else {
+				target = page
+			}
+			r.roundFill(pill, float64(pill.Dy())/2, fill, fill)
+			r.mdiIconIn(icon, pill, 24, ink)
+			zones = append(zones, dashTile{r: hit, page: target + 1, ctl: ctl})
+		}
+		prevPill := image.Rect(dx-arrowGap-btnW, cy-btnH/2, dx-arrowGap, cy+btnH/2)
+		nextPill := image.Rect(dx+w+arrowGap, cy-btnH/2, dx+w+arrowGap+btnW, cy+btnH/2)
+		drawArrow(prevPill, image.Rect(prevPill.Min.X-r.s(10), r.h-foot, prevPill.Max.X+r.s(8), r.h), "chevron-left", "page-prev", -1)
+		drawArrow(nextPill, image.Rect(nextPill.Min.X-r.s(8), r.h-foot, nextPill.Max.X+r.s(10), r.h), "chevron-right", "page-next", 1)
 	}
 
 	// The grid: the cells share what is between the bar and the foot.
@@ -354,13 +369,13 @@ func (r *paint) barItem(it tessera.BarItem, right, base int, pal dashPal, now ti
 func agoText(d time.Duration) string {
 	switch {
 	case d < time.Minute:
-		return "just now"
+		return tr("ui_ago_just_now")
 	case d < time.Hour:
-		return fmt.Sprintf("%d min ago", int(d.Minutes()))
+		return fmt.Sprintf(tr("ui_ago_min"), int(d.Minutes()))
 	case d < 24*time.Hour:
-		return fmt.Sprintf("%d h ago", int(d.Hours()))
+		return fmt.Sprintf(tr("ui_ago_h"), int(d.Hours()))
 	}
-	return fmt.Sprintf("%d d ago", int(d.Hours()/24))
+	return fmt.Sprintf(tr("ui_ago_d"), int(d.Hours()/24))
 }
 
 // tessTile draws one tile in its cells: the badge with its icon at the top, and the name and what it is
@@ -458,10 +473,10 @@ func (r *paint) tessTile(b image.Rectangle, t tessera.Placed, pal dashPal, adj d
 	// A switch at the top right, for something a tap turns on and off; a lock asking to be sure says
 	// what the second tap does there.
 	// The button where it fits beside the badge: the tint and the words say it on a narrow tile.
-	pill := t.Confirm && b.Max.X-pad-r.width(r.faces().button, "Unlock")-r.s(44) > ring.Max.X+r.s(8)
+	pill := t.Confirm && b.Max.X-pad-r.width(r.faces().button, tr("ui_unlock"))-r.s(44) > ring.Max.X+r.s(8)
 	switch {
 	case pill:
-		r.pillButton(b.Max.X-pad, ring.Min.Y+badge/2, "Unlock", btnDanger)
+		r.pillButton(b.Max.X-pad, ring.Min.Y+badge/2, tr("ui_unlock"), btnDanger)
 	case t.Confirm:
 	case t.Taps && toggles(t.Entity) && !t.Gone:
 		sw := image.Rect(b.Max.X-pad-r.s(sc(46)), ring.Min.Y+(badge-r.s(sc(26)))/2, b.Max.X-pad, ring.Min.Y+(badge+r.s(sc(26)))/2)
@@ -532,7 +547,7 @@ func (r *paint) tessTile(b image.Rectangle, t tessera.Placed, pal dashPal, adj d
 		right := b.Min.X + pad + room
 		switch {
 		case pill:
-			right = min(right, b.Max.X-pad-r.width(r.faces().button, "Unlock")-r.s(52))
+			right = min(right, b.Max.X-pad-r.width(r.faces().button, tr("ui_unlock"))-r.s(52))
 		case t.Taps && toggles(t.Entity) && !t.Gone:
 			right = min(right, b.Max.X-pad-r.s(sc(46))-r.s(8))
 		}
@@ -554,7 +569,7 @@ func (r *paint) tessTile(b image.Rectangle, t tessera.Placed, pal dashPal, adj d
 		return zones
 	}
 	if pill && r.width(sub, value) > room {
-		value = "Tap again" // the button beside the badge says what for
+		value = tr("tap_again") // the button beside the badge says what for
 	}
 	r.text(sub, r.fit(sub, value, room), b.Min.X+pad, foot, pal.sub)
 	lines := r.wrapLines(name, t.Name, room)
@@ -712,81 +727,13 @@ func (r *paint) tessControl(row string, a image.Rectangle, t tessera.Placed, pal
 	return []dashTile{z}
 }
 
-// tessDays draws a forecast in b, as many days as fit: side by side, each its name, its weather and its
-// high and low, or one a line when down is set. k is the tile's scale.
+// tessDays draws a Tessera tile's forecast in b (dayCells), as many days as fit.
 func (r *paint) tessDays(b image.Rectangle, days []tessera.Day, down bool, pal dashPal, k float64) {
-	sc := func(n int) int { return int(float64(n)*k + 0.5) }
-	name, hi := r.textFace(false, sc(18)), r.textFace(true, sc(20))
-	if name == nil || hi == nil || b.Dx() <= 0 || b.Dy() <= 0 {
-		return
+	cells := make([]dayCell, len(days))
+	for i, d := range days {
+		cells[i] = dayCell{Name: d.Name, Icon: d.Icon, High: d.High, Low: d.Low, HasHigh: d.HasHigh, HasLow: d.HasLow}
 	}
-	temp := func(d tessera.Day) (string, string) {
-		h, l := "", ""
-		if d.HasHigh {
-			h = strconv.FormatFloat(math.Round(d.High), 'f', 0, 64) + "°"
-		}
-		if d.HasLow {
-			l = strconv.FormatFloat(math.Round(d.Low), 'f', 0, 64) + "°"
-		}
-		return h, l
-	}
-	if down {
-		// A line a day, spread over the room up to half as far apart again.
-		line := r.s(sc(40))
-		n := min(len(days), b.Dy()/max(line, 1))
-		if n > 0 {
-			line = min(b.Dy()/n, r.s(sc(60)))
-		}
-		// The names in a column as wide as the widest, the temperatures at the right, and the weather
-		// in the middle of what is between.
-		names := 0
-		for _, d := range days[:n] {
-			names = max(names, r.width(name, d.Name))
-		}
-		names = min(names, b.Dx()/3)
-		for i, d := range days[:n] {
-			y := b.Min.Y + i*line
-			base := y + line/2 + r.s(sc(7))
-			r.text(name, r.fit(name, d.Name, names), b.Min.X, base, pal.sub)
-			h, l := temp(d)
-			x := b.Max.X
-			if l != "" {
-				x -= r.width(name, l)
-				r.text(name, l, x, base, pal.sub)
-				x -= r.s(sc(8))
-			}
-			x -= r.width(hi, h)
-			r.text(hi, h, x, base, pal.text)
-			if gap := image.Rect(b.Min.X+names, y, x, y+line).Inset(r.s(sc(4))); gap.Dx() >= r.s(sc(20)) {
-				// At most two thirds of the gap, in the Show 5's pixels that icon sizes are in.
-				r.mdiIconIn(d.Icon, gap, min(sc(26), gap.Dx()*66/max(r.s(100), 1)), pal.text)
-			}
-		}
-		return
-	}
-	col := r.s(sc(62))
-	n := min(len(days), b.Dx()/max(col, 1))
-	if n == 0 {
-		return
-	}
-	col = b.Dx() / n
-	icon := min(b.Dy()/2, r.s(sc(40)), b.Dy()-r.s(sc(22))-r.s(sc(44)))
-	if icon < r.s(sc(16)) {
-		return // no room for a day's weather
-	}
-	top := b.Min.Y + (b.Dy()-(r.s(sc(22))+icon+r.s(sc(44))))/2
-	for i, d := range days[:n] {
-		x := b.Min.X + i*col
-		center := func(face font.Face, s string, y int, c color.RGBA) {
-			s = r.fit(face, s, col)
-			r.text(face, s, x+(col-r.width(face, s))/2, y, c)
-		}
-		center(name, d.Name, top+r.s(sc(18)), pal.sub)
-		r.mdiIconIn(d.Icon, image.Rect(x, top+r.s(sc(22)), x+col, top+r.s(sc(22))+icon), sc(30), pal.text)
-		h, l := temp(d)
-		center(hi, h, top+r.s(sc(22))+icon+r.s(sc(20)), pal.text)
-		center(name, l, top+r.s(sc(22))+icon+r.s(sc(42)), pal.sub)
-	}
+	r.dayCells(b, cells, down, pal, k)
 }
 
 // tessFrac is how far v is from lo to hi, from 0 to 1: 0 for a value that is not a number, which would
@@ -950,6 +897,9 @@ func (d *Display) tessMove(x, y int) {
 		} else {
 			dr.scrolling = true // a swipe across the page
 		}
+		// A hold that opened no sheet is a slide or a swipe now: its lift acts, and nothing is pressed.
+		dr.held = false
+		d.press = pressState{}
 	}
 	if dr.sliding {
 		a := dr.tile.adjust
@@ -958,9 +908,9 @@ func (d *Display) tessMove(x, y int) {
 	}
 }
 
-// tessRelease is the finger lifting: a slide sets its level, a swipe far enough turns to the next page
-// or the one before, of those the dots show, and a finger that stayed put until it was a hold opens the
-// tile's sheet.
+// tessRelease is the finger lifting: a slide sets its level, and a swipe far enough turns to the next
+// page or the one before, of those the dots show. A finger that stayed put until it was a long press
+// opened the tile's sheet then (tileHeld), and lifts on nothing.
 func (d *Display) tessRelease(x, y int) {
 	if d.colorOpen() {
 		d.drawnRelease(x, y)
@@ -973,6 +923,7 @@ func (d *Display) tessRelease(x, y int) {
 	page := d.tessPage
 	d.mu.Unlock()
 	switch {
+	case dr.held:
 	case dr.sliding && dr.tile != nil && dr.tile.adjust != nil && dr.tile.tess > 0:
 		slog.Info("tessera slide", "entity", dr.tile.adjust.Entity, "to", dr.value)
 		tessera.SetLevel(dr.tile.tess-1, dr.tile.entity, dr.value)
@@ -985,8 +936,8 @@ func (d *Display) tessRelease(x, y int) {
 		if next, ok := turnPage(v, page, step); ok {
 			d.tessGo(next)
 		}
-	case dr.down && !dr.moved && !dr.sliding && !dr.scrolling && dr.tile != nil && dr.tile.tess > 0:
-		d.tessSheet(dr.tile.entity)
+	case d.wanderedTap(dr, x, y):
+		d.tessTap(dr.at.X, dr.at.Y)
 	}
 	d.wake()
 }

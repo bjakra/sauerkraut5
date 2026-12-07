@@ -147,11 +147,49 @@ func (r *roundRenderer) alertPill(here []home.Alert, y int) {
 	r.zmu.Unlock()
 }
 
+// alertBadgeY is the middle of the badge: in the cap of the circle above the faces that reach up to
+// where the pill goes.
+const alertBadgeY = 44
+
+// alertBadge is the alert pill made small, for the clock styles whose face reaches up to where the pill
+// goes (pillCrowded): the warning mark alone on a disc in the most severe alert's color, centered at
+// y, in the narrow top of the circle where the pill's words do not fit. A tap opens the alert face, as
+// the pill's does.
+func (r *roundRenderer) alertBadge(here []home.Alert, y int) {
+	r.zmu.Lock()
+	r.alertPillAt = image.Rectangle{}
+	r.zmu.Unlock()
+	if len(here) == 0 {
+		return
+	}
+	a := here[0]
+	const rad = 18
+	r.discAt(float64(center), float64(y), rad, a.Color)
+	ink := inkOn(a.Color)
+	top, bot, half := y-9, y+8, 10
+	strokeRing(r.dst, []image.Point{{center, top}, {center + half, bot}, {center - half, bot}}, ink, 2.5)
+	strokeRing(r.dst, []image.Point{{center, top + 6}, {center, bot - 6}}, ink, 2.5)
+	strokeRing(r.dst, []image.Point{{center, bot - 3}, {center, bot - 3}}, ink, 2.5)
+	r.zmu.Lock()
+	r.alertPillAt = image.Rect(center-rad, y-rad, center+rad, y+rad)
+	r.zmu.Unlock()
+}
+
+// pillCrowded is whether a clock style's face reaches up to where the alert pill goes (the time, a
+// date or a city line under it): those show the badge instead.
+func pillCrowded(style string) bool {
+	switch style {
+	case styleDashboard, styleAgenda, styleWeather, styleWorld, styleWords, styleBig, styleStack, styleSun:
+		return true
+	}
+	return false
+}
+
 // alertFace is one alert's whole text on the round face, in a ring of its color.
 func (r *roundRenderer) alertFace(s roundScene) {
 	a := s.alerts.Here[s.alertIdx]
 	r.ringAt(center, center, rimIn-8, rimIn, 0, 2*math.Pi, a.Color)
-	r.centered(r.label, "WEATHER ALERT", 70, a.Color)
+	r.centered(r.label, clip(r.label, r, tr("weather_alert"), 260), 70, a.Color) // the face is narrow this high
 	r.paragraph(r.title, a.Event, 112, colText, 2)
 	sub := clip(r.small, r, alertWhen(a, s.now), 360)
 	top := 176
@@ -165,6 +203,9 @@ func (r *roundRenderer) alertFace(s roundScene) {
 		c color.RGBA
 	}
 	var lines []line
+	for _, l := range r.wrap(r.small, a.Headline, 340) { // a MeteoAlarm warning's own headline
+		lines = append(lines, line{l, colText})
+	}
 	for _, p := range strings.Split(a.Description, "\n") {
 		for _, l := range r.wrap(r.small, p, 340) {
 			lines = append(lines, line{l, colText})
@@ -173,6 +214,11 @@ func (r *roundRenderer) alertFace(s roundScene) {
 	for _, p := range strings.Split(a.Instruction, "\n") {
 		for _, l := range r.wrap(r.small, p, 340) {
 			lines = append(lines, line{l, colAccent})
+		}
+	}
+	if is := alertIssued(a, s.now); is != "" {
+		for _, l := range r.wrap(r.small, is+" · "+a.Sender, 340) {
+			lines = append(lines, line{l, colDim})
 		}
 	}
 	first, rows := top+34, max((392-(top+34))/alertLineH, 1)

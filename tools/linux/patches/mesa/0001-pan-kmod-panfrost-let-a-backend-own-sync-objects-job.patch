@@ -18,8 +18,6 @@ there are no sync files: fences are not exported or imported
 (native_fence_fd is off), the screen has no DRM fd to hand out, BOs are
 not exported, and import is offered if the backend has the hook.
 
-Co-Authored-By: Claude <noreply@anthropic.com>
-Claude-Session: https://claude.ai/code/session_01A7tdbX9rySEX8PF9LVaYr5
 ---
  src/gallium/drivers/panfrost/pan_context.c |  16 ++-
  src/gallium/drivers/panfrost/pan_fence.c   |  47 +++++---

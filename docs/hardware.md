@@ -187,11 +187,12 @@ control never touched the stream and why the ring geometry is what it is.
 
 The bit-identical ch 1 was the **driver**: with the device-tree property
 `amzn,mic-downmix` present, `amzn-mt-spi-pcm.c` replaces ch 0 and ch 1 of
-every frame with their average (`(s0 + s1) / 2`). The LineageOS device trees
-(all eleven appended to the kernel) carry it, so Amazon's own build shipped
-the Show 5 downmixed too. Deleting the property with
+every frame with their average (`(s0 + s1) / 2`). Stock Fire OS (`boot.img` on
+both 1st and 2nd gen Show 5) does not set `amzn,mic-downmix`, so Amazon's own
+front end received the two microphones separately; only the LineageOS 18.1
+device trees (all eleven appended to its kernel) added it. Deleting the property with
 `tools/linux/patch-dtb.py` — no kernel rebuild — makes the driver probe with
-`mic_downmix=0` and the stream carries the two microphones separately
+`mic_downmix=0` and the stream carries the two microphones separately, matching stock Fire OS
 (verified: correlation 0.95, difference −66 dBFS RMS, no longer identical).
 The bench unit boots `techo5-linux-boot-nodownmix.img` since 2026-09-15.
 - Host-side analysis: `go run ./tools/wavstats file.wav`.
@@ -281,6 +282,30 @@ which is a hum TWRP does not have (#291). So on checkers the daemon puts the amp
 first and the mute let go after a short settle, before the next sound goes out
 (`echod/internal/hardware/speaker/idle.go`). The Show 8 1st gen (crown) has the same switch but has
 not been tried, so its amplifier stays on.
+
+### The 1st gen Show 5's loopback is aliased
+
+On checkers the two loopback channels the FPGA packs beside the microphones are brought down to
+16 kHz without being filtered first: what the speaker is sent between 8 and 24 kHz folds back under
+8 kHz. The loopback carries as much at 7.9 kHz as at 2 kHz, while the microphones hear the music
+fall away above 1 kHz. Measured on a unit with music at a normal listening level, its coherence with
+the microphones was 0.93 at 150-300 Hz and under 0.06 from 1.2 to 4 kHz, so an echo canceller
+reading it removes the bass and nothing of the band a wake word is heard in. The two channels are
+also identical, left and right.
+
+So on checkers the daemon replaces them with the reference made in software from what the speaker
+sends (`echod/internal/lib/echoref`, `echod/internal/hardware/mic/softref_cronos.go`), as athena does
+on the mainline kernel. On the same music the canceller then took 17 dB off 0.6-1.2 kHz and 5 to
+7 dB off 1.2-8 kHz, and the wake word over music was heard 8 times in two minutes where it had been
+heard twice.
+
+Crown has the same fault: a 10 kHz tone played reaches its loopback at 6 kHz and a 13 kHz one at
+3 kHz, while the microphones hear neither, so crown takes the software reference too. With the
+built-in canceller that made no difference to the wake word over music that could be measured, but
+with Amazon's factory ASP as the External ASP the wake word scores over music rose from 0.60-1.00 to
+0.88-1.00. Cronos has it too: a 10 kHz tone played reaches its loopback at 6 kHz and a 13 kHz one at
+3 kHz, at the level they were played (measured on a unit 2026-11-29, #806), so it takes the software
+reference as well.
 
 ### Android's audio stack cannot share the devices
 
@@ -456,6 +481,28 @@ whose kaeru is amonet-cronos v2.0.1's (checked by hash), then reads expdb back (
 kaeru, and runs the same file there; its `lk` must stay stock too (patched, it relocked the unit). A cold
 boot is the real test: `fastboot continue` resumes the kaeru already in RAM and proves nothing. `swdl` (p11) holds an Android boot image (Amazon's recovery/download
 image).
+
+### The TECHO5 boot logo on each model
+
+Every screen model shows TECHO5's logo from its bootloader at power-on, before the daemon's own splash.
+All of it is our work, with our own tools:
+
+| Model | Where the logo lives | Done on our units | Written by |
+| --- | --- | --- | --- |
+| Show 5 2nd gen (cronos) | kaeru's copy of LK in `expdb`, the 6105-byte wordmark slot at 335736 | 2026-09-15 | `install-show.py` (`put_logo`), by default |
+| Show 8 1st gen (crown) | the same, at 288716 | 2026-10 | `install-show.py`, by default |
+| Show 5 1st gen (checkers) | the same, at 335308 of amonet-checkers v2.0.1's kaeru | 2026-12-05 (cold-boot checked) | `install-show.py`, by default |
+| Spot (rook) | kaeru's copy of LK in `expdb`, the 480×480 logo's 12096-byte slot at 431416 | 2026-09-16 | `install-spot.py` (techo5-spot), by default |
+| Show 8 2nd gen (athena) | LK itself (`lk`, p18; there is no `expdb`), the 6105-byte wordmark slot at 0x85CBC, LK loaded at 0x56000000 | 2026-10-15, both units | `install-athena.py` (`put_logo`), by default |
+| Skylight | the kernel's own boot logo (fbcon, `tools/linux/skylight/kernel/mklogo.py`) | 2026-10-17 | the Skylight's boot image |
+
+Each installer writes only the logo slot, only over the exact bootloader it was made for (checked by
+sha256 first), reads the result back from the flash and puts its saved copy back if it is wrong.
+`--amazon-logo` keeps Amazon's logo. On athena `lk` is LK proper, not a copy the unlock loads, so a
+wrong write there cannot be undone from fastboot (fastboot lives in LK): the installer only ever writes
+the slot over the one LK whose patched result has booted on our units
+(`tools/boot-logo/athena-wordmark.bin`; made with `tools/linux/patch-lk-logo.py --base 0x56000000
+--bundle 0x85CBC --in-place --key 24 --colors 16`).
 
 ## Factory data (`/proc/idme`)
 

@@ -78,6 +78,63 @@ echod: the exact microWakeWord feature front end (echod/internal/lib/mwwfront)
     SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE,
     EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
+echod: the Echo Dot 5th gen's lux from its TSL2540 (echod/internal/hardware/metrics/lux_tsl2540.go)
+  Ported to Go from src/hassmic/lux.h in echo-dot-assist, https://github.com/Gamer92000/echo-dot-assist
+  (commit ae3a42d3), MIT License:
+
+  Copyright (c) 2026 Julian Imhof
+
+  Permission is hereby granted, free of charge, to any person obtaining a copy
+  of this software and associated documentation files (the "Software"), to deal
+  in the Software without restriction, including without limitation the rights
+  to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+  copies of the Software, and to permit persons to whom the Software is
+  furnished to do so, subject to the following conditions:
+
+  The above copyright notice and this permission notice shall be included in all
+  copies or substantial portions of the Software.
+
+  THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+  IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+  FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+  AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+  LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+  OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+  SOFTWARE.
+
+echod: the frequency-domain echo canceller (echod/internal/lib/aec/freq.go)
+  Ported to Go from SpeexDSP's MDF echo canceller (libspeexdsp/mdf.c), https://github.com/xiph/speexdsp,
+  BSD 3-Clause License. Changes: rewritten in Go in floating point for one microphone and one
+  reference, with a bin-power floor of its own and a pause in learning (SetAdapting).
+
+  Copyright (C) 2003-2008 Jean-Marc Valin
+
+  Redistribution and use in source and binary forms, with or without
+  modification, are permitted provided that the following conditions
+  are met:
+
+  1. Redistributions of source code must retain the above copyright
+  notice, this list of conditions and the following disclaimer.
+
+  2. Redistributions in binary form must reproduce the above copyright
+  notice, this list of conditions and the following disclaimer in the
+  documentation and/or other materials provided with the distribution.
+
+  3. The name of the author may not be used to endorse or promote products
+  derived from this software without specific prior written permission.
+
+  THIS SOFTWARE IS PROVIDED BY THE AUTHOR ``AS IS'' AND ANY EXPRESS OR
+  IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED
+  WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+  DISCLAIMED. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR ANY DIRECT,
+  INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES
+  (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR
+  SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION)
+  HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT,
+  STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN
+  ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
+  POSSIBILITY OF SUCH DAMAGE.
+
 echod (dependency, vendored and changed)
   github.com/zserge/microwakeword — MIT License, Copyright (c) 2025 Serge Zaitsev
   The wake word engine, kept in echod/third_party/microwakeword: the upstream module at commit
@@ -182,8 +239,9 @@ Wake word models (embedded in the daemon)
   Torch's melspectrogram, not a trained model. openWakeWord's CC BY-NC-SA 4.0 terms cover its six
   pre-trained wake words, which TECHO5 does not ship — the wake words below come from elsewhere.
 
-Person detection model (embedded in the daemon, Show and Spot)
-  echod/internal/feature/person/assets/person_detect.tflite — Apache License 2.0
+Person detection model (downloaded by the daemon when person detection is turned on, Show and Spot)
+  techo5-person-detect.tflite, published with the v1.6.40 release; in the source as
+  echod/internal/feature/person/testdata/person_detect.tflite — Apache License 2.0
   TensorFlow Lite Micro's person detection example, https://github.com/tensorflow/tflite-micro,
   tensorflow/lite/micro/models/person_detect.tflite at commit
   aeac6f39e5c7475cea20c54e86d41e3a38312546: an int8 MobileNet v1 trained on the Visual Wake Words
@@ -201,7 +259,7 @@ Wake word models (in the root filesystem, /usr/share/techo5/models)
   esphome/micro-wake-word-models, https://github.com/esphome/micro-wake-word-models, at commit
   05b65922cc433c9df13e98e32a7fe520758c837e. Fetched by tools/fetch-inputs.py.
 
-  computer, jarvis, hey_friday, glados, hal, terminator, marvin, home_assistant — MIT License
+  computer, jarvis, hey_friday, glados, hal, marvin, home_assistant — MIT License
   Copyright (c) 2023 Florian Wartner.
   fwartner/home-assistant-wakewords-collection,
   https://github.com/fwartner/home-assistant-wakewords-collection, at commit
@@ -216,19 +274,34 @@ Test audio, echod/internal/lib/mwwfront/testdata (not shipped in any release)
 
 Linux kernel, https://git.kernel.org (GPL-2.0)
   Releases ship a kernel inside the boot images techo5-boot-<version>.img (Echo Show 5 2nd gen,
-  cronos) and techo5-boot-checkers-<version>.img (1st gen, checkers): Linux 4.9.337 for arm64. It is
-  GPL-2.0, and this is where its source is.
+  cronos), techo5-boot-checkers-<version>.img (1st gen, checkers) and techo5-boot-crown-<version>.img
+  (Echo Show 8 1st gen, crown): Linux 4.9.337 for arm64. It is GPL-2.0, and this is where its source is.
     - Source: github.com/amazon-oss/android_kernel_amazon_mt8163, branch cronos/lineage-18.1, at
       commit 8d928c5176cc — the commit the LineageOS 18.1 boot image was built from (`uname -r` on
-      the unit is 4.9.337-g8d928c5176cc). One commit serves both generations; the 1st gen has its own
-      device trees in the same tree.
-    - Configuration: cronos_defconfig for the 2nd gen, checkers_defconfig for the 1st, from that
-      tree, with Bluetooth added. The resulting configurations are recorded in
-      docs/dumps/cronos-lineage-kernel-4.9.337.config (as LineageOS ships it) and
-      docs/dumps/cronos-techo5-kernel-4.9.337-bt.config (as TECHO5 builds it);
-      docs/dumps/cronos-twrp-kernel-4.9.77.config is the TWRP kernel's, for comparison. All three are
-      derived from that GPL-2.0 source and are GPL-2.0 themselves.
-    - Changes: the patches in tools/linux/patches, applied for the 1st gen Show 5 and Show 8 builds.
+      the unit is 4.9.337-g8d928c5176cc). One commit serves all three; the 1st gen Show 5 and the
+      Show 8 have their own device trees in the same tree.
+    - Configuration: cronos_defconfig for the 2nd gen, checkers_defconfig for the 1st and
+      crown_defconfig for the Show 8, from that tree, with Bluetooth added. The configurations are
+      recorded in docs/dumps/cronos-lineage-kernel-4.9.337.config (as LineageOS ships it) and
+      docs/dumps/cronos-techo5-kernel-4.9.337-bt.config (TECHO5's 2nd gen build with Bluetooth added,
+      from before every board carried the patches below; a patched build now also turns
+      LOCALVERSION_AUTO off and sets LOCALVERSION to -g8d928c5176cc, which keeps the release string the
+      vendor modules check); docs/dumps/cronos-twrp-kernel-4.9.77.config is the TWRP kernel's, for
+      comparison. All three are derived from that GPL-2.0 source and are GPL-2.0 themselves.
+    - Changes for every board (cronos, checkers, crown): the patches in tools/linux/patches/mt8163
+      (issue #917). mt8163-0001-spi-late-interrupt-after-timeout.patch changes
+      drivers/spi/spi-mt65xx.c so an SPI interrupt arriving after its transfer timed out no longer
+      panics the kernel. From upstream Linux: a backport of commit f83a96e5f033 ("spi: mediatek:
+      Avoid NULL pointer crash in interrupt"). The same as the fix shipped by the LineageOS Echo
+      Kiosk Satellite project (jxlarrea): the handler forgets a finished or failed transfer, and a new
+      handle_err hook waits for the handler, turns DMA off and resets the controller. TECHO5's own:
+      handle_err reads SPI_STATUS0 after the reset to clear a pending interrupt, and the handler reads
+      the transfer with READ_ONCE and it is cleared with WRITE_ONCE.
+      mt8163-0002-mic-capture-survives-a-failed-transfer.patch changes
+      sound/soc/mediatek/mt_soc_audio_8163_amzn/amzn-spi-pcm/amzn-mt-spi-pcm.c so the microphones
+      keep reading after a failed transfer, the same fix as shipped by that project. They are
+      modifications of that GPL-2.0 source, so they are GPL-2.0 too.
+    - Changes for the 1st gen Show 5 and the Show 8: the patches in tools/linux/patches.
       checkers-0001-mic-enable-on-capture.patch changes drivers/misc/gating.c, include/misc/gating.h
       and sound/soc/mediatek/mt_soc_audio_8163_amzn/mt_soc_machine.c so that releasing the mute
       latch brings the microphone path back; checkers-0002-camera-follows-the-latch.patch changes
@@ -249,6 +322,14 @@ Town names, echod/internal/feature/home/places.tsv.gz
   each kept as its name (in Latin letters where the screen's font has no others), latitude,
   longitude and population. The rain map credits GeoNames on screen. tools/places/make_places.py
   makes the file from GeoNames' download.
+
+MeteoAlarm's warning regions, echod/internal/feature/home/testdata/meteoalarm-* (not shipped in
+any release)
+  From MeteoAlarm (https://meteoalarm.org, EUMETNET), the geocode and alias files published at
+  https://gitlab.com/meteoalarm-pm-group/documents, licensed under terms equivalent to the Creative
+  Commons Attribution 4.0 License (https://creativecommons.org/licenses/by/4.0/). Changes: eight
+  regions kept, their outlines thinned to about 100 m, for the tests. On a device the regions near
+  home are read from MeteoAlarm's own files when they are needed; nothing of them is in the image.
 
 Radar color tables, echod/internal/feature/home/radar_palettes.go
   The colors RainViewer's API documentation publishes for each radar reflectivity
@@ -294,6 +375,45 @@ Linux kernel for the Skylight Calendar 15, tools/linux/skylight/kernel
   The Wi-Fi and Bluetooth firmware is not shipped: each unit's own goes into its store at install,
   from its vendor partition.
 
+Linux kernel for the Lenovo ThinkSmart View, tools/linux/thinksmart/kernel
+  Built from msm8953-mainline (https://github.com/msm8953-mainline/linux, tag v7.1.3-r0), GPL-2.0;
+  build.sh writes the prepared source tree with its configuration (techo5-thinksmart.config) as
+  linux-7.1.3-techo5-thinksmart-source.tar.xz, the complete source of boot-thinksmart.img, which a
+  root filesystem built with it carries as usr/share/techo5/kernel/boot-thinksmart.img. No release
+  carries it yet.
+  The TAS5782M amplifier driver in src/ (tas5782m*) is rickx's
+  (https://github.com/rickx/ubuntu-thinksmart), as changed in
+  https://github.com/m0s4ik/thinksmart-view-debian (commit 02821bc), GPL-2.0, with its debug build
+  layer removed here (src/LICENSE.tas5782m). The S5KC505A sensor driver, src/s5kc505a.c, is Jetha
+  Chan's (https://github.com/jethac/lenovo-thinksmart-view) with flip controls from that project,
+  GPL-2.0. patches/0001-0003 (q6asm-dai, by Vladyslav Tymoshchuk) and patches/0004 (the venus HFI
+  parser) come from the same project, GPL-2.0. patches/0005, the front camera in the board device
+  tree, is TECHO5's own, GPL-2.0-only OR BSD-3-Clause like the file it changes; patches/0006, the
+  video decoder's interrupt, is TECHO5's own, GPL-2.0-only like the file it changes.
+
+Firmware in the Lenovo ThinkSmart View's image, tools/linux/thinksmart/mkstore.sh
+  The store image carries, from Alpine's packages, two pieces of firmware anyone may pass on, each with
+  its license text beside it in the image (tools/linux/thinksmart/firmware-licenses):
+  - the Adreno GPU's microcode, lib/firmware/qcom/a530_pm4.fw, a530_pfp.fw and a530v3_gpmu.fw2, from
+    linux-firmware (https://git.kernel.org/pub/scm/linux/kernel/git/firmware/linux-firmware.git),
+    Copyright Qualcomm Technologies, Inc., redistributable under Qualcomm's license as linux-firmware's
+    WHENCE says: lib/firmware/qcom/LICENSE.qcom and lib/firmware/qcom/NOTICE.qcom;
+  - the Wi-Fi regulatory database, lib/firmware/regulatory.db and regulatory.db.p7s, from wireless-regdb
+    (https://git.kernel.org/pub/scm/linux/kernel/git/wens/wireless-regdb.git), ISC License, Copyright
+    (c) 2008 Luis R. Rodriguez, Johannes Berg and Michael Green: lib/firmware/LICENSE.wireless-regdb.
+  No other firmware ships: the unit's own is made from its partitions at boot.
+
+lk2nd for the Lenovo ThinkSmart View, tools/linux/thinksmart/lk2nd
+  lk2nd (https://github.com/msm8916-mainline/lk2nd, tag 23.1, commit e9c8b21), built unchanged by
+  build.sh with its own options SIGN_BOOTIMG=1 and LK2ND_QCDTBS="" as its notes for this board say;
+  little kernel's MIT License and lk2nd's BSD-3-Clause, as its source files say, and GPL-2.0-only
+  for this board's device tree and the panel drivers that go into the image. The signature is
+  made with the AOSP test key in lk2nd's own tree (lk2nd/certs), which the board's stock bootloader
+  accepts; it vouches for nothing. A release that publishes the image
+  (techo5-lk2nd-thinksmart-<version>.img) publishes the source it was built from beside it, for the
+  GPL: lk2nd-<tag>-techo5-thinksmart-<version>-source.tar.gz, the tree at that tag as build.sh
+  archives it.
+
 Light sensor, echod/internal/hardware/ambient/em3071x.go
   The Everlight EM3071X's register addresses and the value that switches it on are the ones Rockchip's
   GPL-2.0 driver uses (drivers/input/sensors/lsensor/ls_em3071x.c in Rockchip's kernel). They are
@@ -324,7 +444,7 @@ U-Boot, https://u-boot.org (GPL-2.0-or-later), with the boot layer of u-boot-ama
 BusyBox, https://busybox.net (GPL-2.0)
   The Skylight's installer and bench images carry it as bin/busybox, and the Skylight and athena
   stores as /bin/busybox.static (PID 1's interpreter): Alpine Linux's busybox-static package (armv7,
-  busybox-static-1.37.0-r31 from Alpine v3.24), unmodified. Its source is
+  busybox-static-1.37.0-r32 from Alpine v3.24), unmodified. Its source is
   https://busybox.net/downloads/busybox-1.37.0.tar.bz2 with Alpine's build files and patches,
   https://gitlab.alpinelinux.org/alpine/aports/-/tree/3.24-stable/main/busybox. The Skylight's
   installer and bench images say so in a SOURCES file beside it.
@@ -359,10 +479,12 @@ Shairport Sync, https://github.com/mikebrady/shairport-sync (MIT, with parts und
   and AAC decoders and swresample (above, LGPL-2.1-or-later) are linked into it statically; the
   source of both and tools/linux/build-shairport-sync.sh rebuild or relink it. Its license files are
   in tools/linux/licenses/shairport-sync and in every root filesystem, /usr/share/licenses/shairport-sync.
-  Changes: two. tools/linux/shairport-sync-stdout-delay.patch gives its stdout output a delay() (how
+  Changes: three. tools/linux/shairport-sync-stdout-delay.patch gives its stdout output a delay() (how
   much is still to be heard, which the daemon reports), so it keeps in step with a group; MIT too.
   tools/linux/shairport-sync-ssrc0-fallback.patch, by iVolt1 (https://github.com/iVolt1, TECHO5 issue
   #468), lets it play Music Assistant's buffered AirPlay 2 stream, whose sender sends SSRC 0.
+  tools/linux/shairport-sync-ma-format.patch is upstream's own fix (development commit deb83848) for
+  Music Assistant's newer sender, which sends ALAC 44.1 kHz/16-bit as SSRC 0x12000000.
 
 nqptp, https://github.com/mikebrady/nqptp (GPL-2.0)
   Every root filesystem carries nqptp 1.2.9, the clock AirPlay 2 needs, as /usr/local/bin/techo5-nqptp
@@ -382,10 +504,17 @@ librespot, https://github.com/librespot-org/librespot (MIT)
   tools/linux/licenses/librespot and, where it is carried, /usr/share/licenses/librespot.
 
 Mesa, https://mesa3d.org (MIT, with some files under other licenses)
-  The Echo Show 8 2nd gen's (athena) root filesystem carries Mesa 26.1.6's libraries in /usr/lib for its
-  GPU helper (/usr/local/bin/techo5-gpu, TECHO5's own): built with only the panfrost driver, EGL, GLES
-  and GBM, unmodified, by tools/linux/build-mesa.sh from https://mesa.freedesktop.org/archive/mesa-26.1.6.tar.xz
-  (its SHA-512 is in the build script). Most of Mesa is MIT; each source file names its own license, and
+  Every screen model's root filesystem carries Mesa 26.1.6's libraries in /usr/lib for its GPU helper
+  (/usr/local/bin/techo5-gpu, TECHO5's own): built with only the panfrost driver, EGL, GLES and GBM by
+  tools/linux/build-mesa.sh from https://mesa.freedesktop.org/archive/mesa-26.1.6.tar.xz (its SHA-512 is
+  in the build script). The Show 8 2nd gen's and the Skylight's are unmodified; the other Shows' and the
+  Echo Spot's are built with tools/linux/patches/mesa applied (build-mesa.sh --kbase), a backend for
+  Arm's kbase kernel driver. Patches 0001-0003 are bjakra's, from the sauerkraut5 fork of TECHO5
+  (https://github.com/bjakra/sauerkraut5), under the same MIT License as TECHO5; 0004 is TECHO5's.
+  So are, from the same fork and under the same terms, the GPU helper's framebuffer path (EGL
+  surfaceless onto /dev/fb0 on the kbase boards), the tools that check the kbase path on a unit
+  (tools/gpu/kbase) and the --kbase and --cross builds of build-mesa.sh (with
+  tools/linux/mesa-armv7-cross.ini). Most of Mesa is MIT; each source file names its own license, and
   the others it uses are with it in tools/linux/licenses/mesa and, where it is carried,
   /usr/share/licenses/mesa.
 
@@ -427,17 +556,24 @@ Tailscale, https://github.com/tailscale/tailscale (BSD 3-Clause License)
   source by tools/linux/build-tailscaled.sh, unmodified. Its license is in every root filesystem,
   /usr/share/licenses/tailscale.
 
-NetBird, https://github.com/netbirdio/netbird (BSD 3-Clause License, for the client)
-  Not in any image: when NetBird is switched on, the device downloads the client from TECHO5's release
-  (netbird-arm64.tar.gz, built from NetBird's source by tools/linux/build-netbird.sh, unmodified).
-  Copyright (c) 2022-2026 NetBird GmbH & AUTHORS. Its license file travels with it in the archive and is
-  kept beside the client on the device.
-
 Noto Sans JP, https://github.com/google/fonts (SIL Open Font License 1.1)
   Not in any image or daemon: a device whose screen language is Japanese downloads it from TECHO5's
   release (techo5-noto-sans-jp.tar.gz). Copyright 2014-2021 Adobe (http://www.adobe.com/), with Reserved
   Font Name 'Source'. Cut down to the characters the screen draws by tools/fonts/make_cjk_font.py. Its
   OFL.txt travels with it and is kept on the device with the other licenses.
+
+Noto Emoji, https://github.com/google/fonts (SIL Open Font License 1.1)
+  Not in any image or daemon: a device with a screen downloads it from TECHO5's release
+  (techo5-noto-emoji.tar.gz) the first time it has an emoji to draw. Copyright 2013 Google LLC. Cut
+  down to one weight and the characters it maps by tools/fonts/make_emoji_font.py. Its OFL.txt travels
+  with it and is kept on the device with the other licenses.
+
+Fluent Emoji, https://github.com/microsoft/fluentui-emoji (MIT License)
+  Not in any image or daemon: a device with a screen downloads it from TECHO5's release
+  (techo5-fluent-emoji.tar.gz) with Noto Emoji, and draws emoji from it in color. Copyright (c)
+  Microsoft Corporation. The Flat artwork, made into a color font by tools/fonts/make_color_emoji_font.py:
+  gradients filled with their middle color, and a thin light edge added under the mostly dark emoji.
+  Its LICENSE travels with it and is kept on the device with the other licenses.
 
 echod: Tessera's World clock and Custom card plugins (echod/internal/feature/display/tessera_plugins.go,
 tessera_card.go)
@@ -454,8 +590,9 @@ Alpine Linux packages
   with the source archives at https://dl-cdn.alpinelinux.org/alpine/v3.24/.
 
 Mesa, https://mesa3d.org (MIT License)
-  The 2nd gen Show 8's root filesystem carries a cut-down Mesa (panfrost, EGL, GLES and GBM) for
-  techo5-gpu (tools/gpu), built unmodified from the Mesa release tools/linux/build-mesa.sh names; its source is
+  Every screen model's root filesystem carries a cut-down Mesa (panfrost, EGL, GLES and GBM) for
+  techo5-gpu (tools/gpu), built from the Mesa release tools/linux/build-mesa.sh names, with the kbase
+  patches in tools/linux/patches/mesa for the MT8163 Shows and the Spot; its source is
   https://archive.mesa3d.org.
 
 echod (dependency)
@@ -500,6 +637,62 @@ echod (dependency)
   Copyright the go-text authors.
   Shaping Khmer, Thai, Lao, Myanmar and the Indic scripts in a font of one's own (lib/fonts). Used
   here under the BSD 3-Clause License, whose text is as above, under github.com/miekg/dns.
+
+echod (dependency)
+  golang.org/x/net — BSD 3-Clause License
+  Copyright 2009 The Go Authors.
+  Joining the SSDP group on each network (ipv4, feature/dlna) and reading web pages' HTML (html).
+  The BSD 3-Clause License's text is as above, under github.com/miekg/dns.
+
+echod (dependency)
+  github.com/cloudsoda/go-smb2 — BSD 2-Clause License
+  Copyright (c) 2016 Hiroshi Ioka. All rights reserved.
+  SMB client for network libraries (feature/libraries). The BSD 2-Clause License's text is as above,
+  under github.com/emiago/sipgo and github.com/zaf/g711.
+
+echod (dependency)
+  github.com/cloudsoda/sddl — GNU Lesser General Public License v3.0
+  Windows security descriptors, used by go-smb2. Used unmodified; its source is at
+  https://github.com/cloudsoda/sddl. TECHO5's own source is public under the MIT license, so the
+  daemon can be rebuilt and relinked against a changed copy, as the license requires.
+
+echod (dependency)
+  github.com/geoffgarside/ber — BSD 3-Clause License
+  Copyright (c) 2009 The Go Authors. All rights reserved.
+  ASN.1 BER encoding, used by go-smb2's NTLM sign-in. The BSD 3-Clause License's text is as above,
+  under github.com/miekg/dns.
+
+echod (dependency)
+  github.com/hashicorp/go-uuid — Mozilla Public License 2.0
+  Copyright © 2015-2022 HashiCorp, Inc.
+  Kerberos support pulled in by go-smb2 (gokrb5 and its helpers). Used unmodified; its source is at
+  https://github.com/hashicorp/go-uuid, as the license requires for the binaries that include it.
+
+echod (dependency)
+  github.com/jcmturner/aescts/v2 — Apache License 2.0
+  Kerberos support pulled in by go-smb2 (gokrb5 and its helpers).
+
+echod (dependency)
+  github.com/jcmturner/dnsutils/v2 — Apache License 2.0
+  Kerberos support pulled in by go-smb2 (gokrb5 and its helpers).
+
+echod (dependency)
+  github.com/jcmturner/gofork — BSD 3-Clause License
+  Copyright (c) 2009 The Go Authors. All rights reserved.
+  Kerberos support pulled in by go-smb2 (gokrb5 and its helpers). The BSD 3-Clause License's text
+  is as above, under github.com/miekg/dns.
+
+echod (dependency)
+  github.com/jcmturner/goidentity/v6 — Apache License 2.0
+  Kerberos support pulled in by go-smb2 (gokrb5 and its helpers).
+
+echod (dependency)
+  github.com/jcmturner/gokrb5/v8 — Apache License 2.0
+  Kerberos support pulled in by go-smb2 (gokrb5 and its helpers).
+
+echod (dependency)
+  github.com/jcmturner/rpc/v2 — Apache License 2.0
+  Kerberos support pulled in by go-smb2 (gokrb5 and its helpers).
 
 echod (spoken prompts)
   The prompts a device with no screen says while it is set up (feature/improv/say) were spoken by

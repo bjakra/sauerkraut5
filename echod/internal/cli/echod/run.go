@@ -11,7 +11,10 @@ import (
 
 	"github.com/HuskerMinion/techo5/echod/internal/android/logd"
 	"github.com/HuskerMinion/techo5/echod/internal/boot"
+	"github.com/HuskerMinion/techo5/echod/internal/config"
+	"github.com/HuskerMinion/techo5/echod/internal/hardware/privacy"
 	"github.com/HuskerMinion/techo5/echod/internal/layout"
+	"github.com/HuskerMinion/techo5/echod/internal/lib/panelctl"
 	"github.com/HuskerMinion/techo5/echod/internal/lib/profile"
 	"github.com/HuskerMinion/techo5/echod/internal/lib/safe"
 )
@@ -28,6 +31,16 @@ func newRunCmd() *cobra.Command {
 			h := logd.NewHandler(layout.LogTag, cmd.ErrOrStderr())
 			defer h.Close()
 			slog.SetDefault(slog.New(h))
+			// Every package has initialized by now: the panel's control line may hand on what the app
+			// has said (panelctl.Ready). On a device that is not a panel nothing ever dialed it.
+			panelctl.Ready()
+			// The board's codename for the login banner (/etc/profile.d/techo5-banner.sh): the kernel
+			// does not name every board (the Spot's says only mt8163). In /run, so nothing is written
+			// to flash; not on Android, which has no login shell of ours.
+			if !layout.OnAndroid() {
+				_ = os.MkdirAll("/run/techo5", 0o755)
+				_ = os.WriteFile("/run/techo5/board", []byte(layout.Board+"\n"), 0o644)
+			}
 
 			// init discards our stderr, so a panic would otherwise vanish and look like a silent
 			// restart. Log it, then let it kill the process as it would have.
@@ -45,7 +58,12 @@ func newRunCmd() *cobra.Command {
 			signal.Ignore(syscall.SIGHUP)
 
 			safe.Go("profile", func() { profile.Watch(ctx) })
-			return boot.Run(ctx)
+			// This process holds the mute; the CLI's tools that open the capture do not.
+			privacy.HoldTheMute()
+			err := boot.Run(ctx)
+			// A stepper held on the screen as the daemon stops keeps its steps (config.HoldWrites).
+			config.Flush()
+			return err
 		},
 	}
 

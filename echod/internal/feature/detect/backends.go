@@ -4,12 +4,14 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"strings"
 
 	"github.com/zserge/microwakeword"
 	"github.com/zserge/microwakeword/audiofrontend"
 
 	"github.com/HuskerMinion/techo5/echod/internal/lib/mwwfront"
 	"github.com/HuskerMinion/techo5/echod/internal/lib/oww"
+	"github.com/HuskerMinion/techo5/echod/internal/lib/tflite"
 	"github.com/HuskerMinion/techo5/echod/internal/lib/wake"
 )
 
@@ -54,9 +56,47 @@ func newBackend(k wake.Kind) (backend, error) {
 // exactFor is whether a model runs on the exact front end. A model sent from the setup page always
 // does: it was trained on the reference's features, which the approximate front end only roughly
 // makes, and a model of one's own has no tuned sensitivity on the approximate one to keep. Some score
-// next to nothing on it while the exact one wakes them at full score (#352). The image's and Home
-// Assistant's words follow ExactFrontEnd, so their sensitivity settings keep meaning what they did.
-func exactFor(m wake.Model, exact bool) bool { return exact || m.Uploaded }
+// next to nothing on it while the exact one wakes them at full score (#352). One from Home Assistant's
+// custom_wake_words is nearly always somebody's own too, and the same file that woke a Dot uploaded
+// stayed silent from there. The image's words follow ExactFrontEnd, so their sensitivity settings
+// keep meaning what they did.
+//
+// A model that names its front end in its own file (mww_feature_frontend, which wakesmith writes) runs
+// on that one, whatever it is and wherever it came from: "tflm" is the exact one, "zserge" the
+// approximate one, where a model tuned there has its cutoffs (frontEndOf).
+func exactFor(m wake.Model, exact bool) bool {
+	if e, tagged := frontEndOf(m.Path); tagged {
+		return e
+	}
+	return exact || m.Uploaded || m.FromHomeAssistant
+}
+
+// frontEndTag is the metadata entry a model names its feature front end in.
+const frontEndTag = "mww_feature_frontend"
+
+// frontEndOf is whether the model at path names the exact front end ("tflm") or the approximate one
+// ("zserge"), and whether it names one at all: a file that cannot be read, or a value not known, names
+// none.
+func frontEndOf(path string) (exact, tagged bool) {
+	if path == "" {
+		return false, false
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return false, false
+	}
+	v, ok, err := tflite.Metadata(raw, frontEndTag)
+	if err != nil || !ok {
+		return false, false
+	}
+	switch strings.TrimSpace(string(v)) {
+	case "tflm":
+		return true, true
+	case "zserge":
+		return false, true
+	}
+	return false, false
+}
 
 // frontKey is one feature front end: its step in ms, and whether it is the exact one.
 type frontKey struct {
@@ -70,7 +110,27 @@ type frontKey struct {
 // features the models were trained on. They score differently enough that the sensitivity settings
 // mean different things on each, so it is a switch for now: TECHO5_WAKE_FRONTEND=exact in the daemon's
 // environment, read when it starts. A backend keeps the one it was made with.
-var ExactFrontEnd = os.Getenv("TECHO5_WAKE_FRONTEND") == "exact"
+//
+// The Echo Dot 5th gen starts on the exact one (exactByDefault): it has no settings from before to
+// keep meaning what they did, and its microphones are where the approximate one loses most. The same
+// "Hey Jarvis" through the daemon's path, the word from across a room (the direct sound and a 0.5 s
+// tail at 0 dB under it, speech at -60 dBFS, six voices): 0.56 to 1.00 on the approximate front end and
+// 1.00 six times on the exact one; over the speaker's own music at -40 dBFS at the microphones, 5 of 6
+// with the worst at 0.31 against 6 of 6 with the worst at 0.99. That spread is what the unit showed
+// in a quiet room (0.63 to 0.99, 2 of 6 over 0.85; wakebench, 2026-11-22). It costs less, too.
+// TECHO5_WAKE_FRONTEND=approx is the way back.
+var ExactFrontEnd = exactFrontEnd(os.Getenv("TECHO5_WAKE_FRONTEND"), exactByDefault)
+
+// exactFrontEnd is the front end the environment asks for, or the board's own where it asks for none.
+func exactFrontEnd(env string, byDefault bool) bool {
+	switch env {
+	case "exact":
+		return true
+	case "approx":
+		return false
+	}
+	return byDefault
+}
 
 // microBackend is microWakeWord. Each wake word is its own streaming model, but they all read the same
 // features of the same audio, so the feature front end runs once per step size and every model is fed
@@ -82,8 +142,9 @@ type microBackend struct {
 	step   map[string]frontKey // each model's front end
 	fronts map[frontKey]*microFront
 	scores map[string]float64
-	gone   []string // dropped by feed, for failed
-	exact  bool     // mwwfront rather than zserge's audiofrontend for every model; see ExactFrontEnd
+	gone   []string       // dropped by feed, for failed
+	fails  map[string]int // inferences each model has failed in a row
+	exact  bool           // mwwfront rather than zserge's audiofrontend for every model; see ExactFrontEnd
 }
 
 // microDetector is what the backend asks of a loaded model: microwakeword.Detector, or a stand-in in
@@ -91,6 +152,9 @@ type microBackend struct {
 type microDetector interface {
 	ProcessFeatures(frames [][]int8) bool
 	SlidingAverage() float64
+	// Err is why the last inference failed, nil when none has: a model that loads but cannot run
+	// fails every inference and scores nothing, which is otherwise silence (#692).
+	Err() error
 }
 
 // featureFront is a microWakeWord feature front end: one window of audio in, a frame of 40 features
@@ -196,10 +260,29 @@ func (b *microBackend) run(id string, det microDetector, feat [][]int8) (ok bool
 		}
 	}()
 	det.ProcessFeatures(feat)
+	if err := det.Err(); err != nil {
+		// A model that cannot run fails every inference; one bad frame is not that. Only a run of them
+		// drops it (failsToDrop, about half a second of audio).
+		if b.fails == nil {
+			b.fails = map[string]int{}
+		}
+		b.fails[id]++
+		if b.fails[id] < failsToDrop {
+			return true
+		}
+		delete(b.fails, id)
+		slog.Error("wake word dropped: its model failed on live audio", "id", id, "err", err)
+		return false
+	}
+	delete(b.fails, id)
 	return true
 }
 
+// failsToDrop is how many inferences in a row a model must fail before it is dropped.
+const failsToDrop = 25
+
 func (b *microBackend) unload(id string) {
+	delete(b.fails, id) // a model chosen again starts with a clean count
 	step := b.step[id]
 	delete(b.dets, id)
 	delete(b.step, id)
@@ -241,6 +324,7 @@ func (b *microBackend) failed() []string {
 }
 
 func (b *microBackend) close() {
+	clear(b.fails)
 	clear(b.dets)
 	clear(b.step)
 	clear(b.fronts)

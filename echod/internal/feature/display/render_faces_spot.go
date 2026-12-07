@@ -11,6 +11,7 @@ import (
 
 	"golang.org/x/image/font"
 
+	"github.com/HuskerMinion/techo5/echod/internal/lib/hass"
 	"github.com/HuskerMinion/techo5/echod/internal/lib/locale"
 )
 
@@ -99,7 +100,8 @@ func (r *roundRenderer) worldFace(s roundScene) {
 	r.footLine(s, 412, "")
 }
 
-// agendaFace is the time at the top and the coming events under it, as many as fit.
+// agendaFace is the time at the top and the coming events under it, as many as fit, turning to the
+// next ones when more are coming (agendaPage).
 func (r *roundRenderer) agendaFace(s roundScene) {
 	h := r.styleFace(true, 64)
 	hm := clockHM(s.now)
@@ -111,7 +113,7 @@ func (r *roundRenderer) agendaFace(s roundScene) {
 	x := center - (r.width(h, hm)+aw)/2
 	r.text(h, hm, x, 134, colText)
 	if ampm != "" {
-		r.text(r.label, ampm, x+r.width(h, hm)+6, 134, colAccent)
+		r.text(r.label, ampm, x+r.width(h, hm)+6, 134, colText)
 	}
 	r.centered(r.styleFace(false, 20), locale.LongDate(s.now, screenLang()), 166, colDim)
 	r.line(90, 188, 390, 188, 2, colTrack)
@@ -126,15 +128,31 @@ func (r *roundRenderer) agendaFace(s roundScene) {
 		n = 3
 		r.footLine(s, 386, "")
 	}
-	for i, e := range s.style.next[:min(len(s.style.next), n)] {
+	for i, e := range agendaPage(s.style.next, n, s.now) {
 		y := 226 + i*40
 		half := chord(y-8)/2 - 40
 		left := center - half
 		when := dashWhenSpot(e.Start, e.AllDay, s.now)
 		r.text(f, when, left, y, colTimer)
-		tx := left + 96
+		// A dot in the event's calendar color before its name, as the calendar face has (#667).
+		tx := r.eventDot(s.style.eventColor(e), left+96, y, f)
 		r.text(f, spotClip(r, f, e.Summary, center+half-tx), tx, y, colText)
 	}
+}
+
+// agendaTurn is how long the Agenda shows each set of events when more are coming than fit.
+const agendaTurn = 10 * time.Second
+
+// agendaPage is the events the Agenda shows at now: all of them while they fit, else n at a time, each
+// set for agendaTurn and back to the first after the last. It goes by the clock alone, since the face
+// is drawn again every second.
+func agendaPage(events []hass.Event, n int, now time.Time) []hass.Event {
+	if len(events) <= n {
+		return events
+	}
+	sets := (len(events) + n - 1) / n
+	i := int(now.Unix()/int64(agendaTurn/time.Second)) % sets
+	return events[i*n : min(len(events), (i+1)*n)]
 }
 
 // glowFace is the time over colors drifting slowly across the face, like a lava lamp. Over a photo the

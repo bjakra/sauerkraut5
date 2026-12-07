@@ -40,6 +40,10 @@ type Screen struct {
 	// waits for a touch. (#397)
 	NightInfo bool `json:"night_info,omitempty"`
 
+	// NoNightAlarm leaves the next alarm off an Echo Show 5's or Show 8's night clock, which otherwise shows it under
+	// the time in the night's own dim red (on unless this is set; display/night_alarm.go, #619).
+	NoNightAlarm bool `json:"no_night_alarm,omitempty"`
+
 	// IgnoreRoomLights has the screen's light in Home Assistant described as a configuration entity, so
 	// it stands apart from the room's lights, and the Screen power switch is what a voice names
 	// (feature/display, screen_room.go). Off, the usual, the light stands with the room's lights as it
@@ -90,6 +94,9 @@ type Screen struct {
 
 	// Clock24 shows times on the screen as 15:04 instead of 3:04 PM.
 	Clock24 bool `json:"clock_24,omitempty"`
+	// NoAMPM leaves the AM/PM off a 12-hour clock face: 3:04 alone. Times within a line of text (an
+	// alarm's, an event's) keep theirs, where a bare 7:00 could be either. No effect on a 24-hour clock.
+	NoAMPM bool `json:"no_ampm,omitempty"`
 
 	// CameraMinutes is how long a camera opened from the screen stays up: 0 for the default minute,
 	// -1 until it is tapped closed.
@@ -191,6 +198,11 @@ type Screen struct {
 	// somebody wants it, so an update changes nobody's screen.
 	MuteRingSubtle bool `json:"mute_ring_subtle,omitempty"`
 
+	// NoMicOffPill leaves "Microphone off" out of the header on a Show, whose red mute light already
+	// says it (on unless this is set: the Show Microphone off switch, display/mic_off_pill.go, #621).
+	// A board with no mute light shows it whatever this says.
+	NoMicOffPill bool `json:"no_microphone_off_pill,omitempty"`
+
 	// CameraDotWatchedOnly lights the Spot's camera dot only while a picture leaves the device, not
 	// whenever the camera runs (#431). NoIdleRing leaves out the Spot's gray rim while nothing else is
 	// on it. Both off until somebody wants them, so an update changes nobody's screen.
@@ -206,6 +218,12 @@ type Screen struct {
 	// "pt", "ru", "ja" — empty for all of them. It has nothing to do with what the assistant understands or
 	// says, which is Home Assistant's pipeline; it decides only which pages a sentence brings up.
 	Language string `json:"language,omitempty"`
+
+	// LanguageMoved is whether a saved screen language has had its one look for the ca move: the ca
+	// key held the Valencian catalog until Central Catalan took it over, and a device saved with ca
+	// chose Valencian, which it keeps under its own key (moveLanguage). It defaults to false so that a
+	// file saved before it existed gets its look; a new device is born with it set.
+	LanguageMoved bool `json:"language_moved,omitempty"`
 
 	// ClockTap is what a tap on the clock does: empty starts a voice turn, as it always has,
 	// "dashboard" puts the dashboard up, "deck" the deck (Show), and "nothing" leaves it, for a panel
@@ -283,6 +301,34 @@ func defaultScreen() Screen {
 	return Screen{On: true, Brightness: DefaultScreenBrightness, Auto: true, Theme: DefaultTheme}
 }
 
+// languageSplits are the languages that have been split into variants: the old key held one of
+// them, and a device saved under it chose that one on purpose, so it keeps it under the variant's
+// own key and hears once about whatever took the old key over. A future split — an Argentine
+// Spanish, a Cantonese beside Mandarin, an Australian English — is a line here, and the notice
+// comes with it. announces is the new thing's name as the menu itself shows it.
+var languageSplits = []struct{ was, keeps, announces string }{
+	{"ca", "ca-valencia", "Català"},
+}
+
+// moveLanguage gives a device saved before its language was split into variants the variant's own
+// key, so the old key is free for the one that took it over: everybody who set it chose the old
+// content on purpose, and wakes up in it. One look per file — the flag says it has been seen — so
+// a key chosen after the move means what it now says, and stays. It reports the name of what the
+// menu has gained, which is what the start-up tells the owner about.
+func (c *Config) moveLanguage() string {
+	if c.Screen.LanguageMoved {
+		return ""
+	}
+	c.Screen.LanguageMoved = true
+	for _, s := range languageSplits {
+		if c.Screen.Language == s.was {
+			c.Screen.Language = s.keeps
+			return s.announces
+		}
+	}
+	return ""
+}
+
 type ScreenWriter struct{ st *Store }
 
 func (w ScreenWriter) On(v bool) error {
@@ -335,6 +381,10 @@ func (w ScreenWriter) NightInfo(v bool) error {
 	return w.st.Update(func(c *Config) { c.Screen.NightInfo = v })
 }
 
+func (w ScreenWriter) NoNightAlarm(v bool) error {
+	return w.st.Update(func(c *Config) { c.Screen.NoNightAlarm = v })
+}
+
 func (w ScreenWriter) NightTapLifts(v bool) error {
 	return w.st.Update(func(c *Config) { c.Screen.NightTapLifts = v })
 }
@@ -380,6 +430,11 @@ func (w ScreenWriter) Welcomed(v bool) error {
 
 func (w ScreenWriter) Clock24(v bool) error {
 	return w.st.Update(func(c *Config) { c.Screen.Clock24 = v })
+}
+
+// ClockFormat sets the 24-hour clock and the AM/PM together, as one choice.
+func (w ScreenWriter) ClockFormat(h24, noAMPM bool) error {
+	return w.st.Update(func(c *Config) { c.Screen.Clock24, c.Screen.NoAMPM = h24, noAMPM })
 }
 
 func (w ScreenWriter) CameraMinutes(v int) error {
@@ -488,6 +543,10 @@ func (w ScreenWriter) MuteRingSubtle(v bool) error {
 	return w.st.Update(func(c *Config) { c.Screen.MuteRingSubtle = v })
 }
 
+func (w ScreenWriter) NoMicOffPill(v bool) error {
+	return w.st.Update(func(c *Config) { c.Screen.NoMicOffPill = v })
+}
+
 func (w ScreenWriter) CameraDotWatchedOnly(v bool) error {
 	return w.st.Update(func(c *Config) { c.Screen.CameraDotWatchedOnly = v })
 }
@@ -522,6 +581,10 @@ func (w ScreenWriter) ModernNowPlaying(on bool) error {
 
 func (w ScreenWriter) Language(v string) error {
 	return w.st.Update(func(c *Config) { c.Screen.Language = v })
+}
+
+func (w ScreenWriter) LanguageMoved(v bool) error {
+	return w.st.Update(func(c *Config) { c.Screen.LanguageMoved = v })
 }
 
 func (w ScreenWriter) ClockTap(v string) error {

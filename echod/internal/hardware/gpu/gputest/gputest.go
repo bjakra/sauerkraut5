@@ -63,7 +63,7 @@ type Config struct {
 	// every effect's program, as a compiler would.
 	NoEffects, BadProgram bool
 	// Late, when not 0, has a frame presented ahead fail with that errno after its present was
-	// answered: the request after it is answered with it, as the helper does.
+	// answered: the screen's next sync or present is answered with it, as the helper does.
 	Late syscall.Errno
 }
 
@@ -195,7 +195,7 @@ func serve() {
 		var rep reply
 		replyFD := -1
 		op := req.op
-		if deferred != 0 {
+		if deferred != 0 && (op == 3 || op == 4 || op == 10 || op == 13) {
 			rep.status, deferred, op = -int32(deferred), 0, 0
 			say("late")
 		}

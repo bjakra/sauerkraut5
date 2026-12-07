@@ -2,11 +2,15 @@ package remote
 
 import (
 	"encoding/json"
+	"math"
 	"net/http"
 	"slices"
 	"strconv"
+	"strings"
 
 	esphome "github.com/ygelfand/go-esphome-device"
+
+	"github.com/HuskerMinion/techo5/echod/internal/component"
 )
 
 // What the API may change. Home Assistant may change everything, over a link it encrypts and a device it
@@ -20,19 +24,22 @@ var readOnly = []string{
 	// Doors on the network, and this API itself.
 	"remote_api", "ssh", "setup_page", "camera_web_access", "screen_web_access", "remote_adb", "insecure_tls",
 	"airplay", "airplay_2", "spotify_connect", "dlna", "dlna_video", "video", "sendspin", "bluetooth_proxy",
-	"bluetooth_proxy_connections", "snapcast", "snapcast_server",
+	"bluetooth_proxy_connections", "snapcast", "snapcast_server", "cast",
 	// Off the network for hours: a caller could take the device out of its own reach (Wi-Fi quiet hours).
 	"wifi_quiet_hours", "wifi_quiet_hours_start", "wifi_quiet_hours_end",
 	// Listening, watching and keeping.
-	"mic_mute", "microphone_asp_selected", "intercom_drop_in", "talk_back", "record_takes", "baby_monitor", "baby_monitor_light", "camera_live", "screen_camera_dot", "keep_wake_clips", "keep_recordings_1",
-	"keep_recordings_2", "presence", "presence_detection", "gestures", "wake_word_on_home_assistant",
-	"confirm_wake_with_home_assistant",
+	"mic_mute", "microphone_asp_selected", "intercom_drop_in", "talk_back", "record_takes", "baby_monitor", "baby_monitor_light", "camera_live", "screen_camera_dot", "keep_wake_clips", "send_wake_clips_to", "keep_recordings_1",
+	"keep_recordings_2", "presence", "presence_sensitivity", "presence_detection", "gestures", "wake_word_on_home_assistant",
+	"confirm_wake_with_home_assistant", "send_wake_direction",
 	// The words of a request kept off Home Assistant's history (Send voice text).
 	"send_voice_text",
 	// When the microphones open: a press that starts listening, and how readily a word or a sound does.
 	"wake_assistant_1", "wake_assistant_2", "wake_threshold_1", "wake_threshold_2",
 	"wake_playing_threshold_1", "wake_playing_threshold_2", "confirm_threshold", "confirm_below_nearest_score",
 	"max_listen_1", "max_listen_2",
+	// Which model the stop word listens with (#741): what the microphones listen for, as the hang-up
+	// word's select is. Its threshold stays writable, as it has been.
+	"stop_word",
 	// New uses of the microphones and the camera: measuring the room, listening for claps, a finger held
 	// on the clock, serving the camera, and which device answers a wake word.
 	"ambient_noise_sensor", "clap_gesture", "clap_sensitivity", "clock_hold_gesture", "camera_streaming", "camera_login_from_ha",
@@ -52,13 +59,13 @@ var readOnly = []string{
 	// What it runs.
 	"check_for_updates", "update_automatically", "update_channel", "restart", "purge_cache",
 	// The tailnet, and setting up from afar.
-	"tailscale", "netbird", "setup_remote", "setup_let_in",
+	"tailscale", "setup_remote", "setup_let_in",
 }
 
 // Writable is whether the API may change e. Exported for the test that walks every entity the device has.
 func Writable(e esphome.Entity) bool {
 	b := base(e)
-	if b == nil || b.Category == esphome.CategoryDiagnostic || slices.Contains(readOnly, b.ObjectID) {
+	if b == nil || b.Category == esphome.CategoryDiagnostic || strings.HasPrefix(b.ObjectID, "addon_") || slices.Contains(readOnly, b.ObjectID) {
 		return false
 	}
 	switch e.(type) {
@@ -109,6 +116,14 @@ type entity struct {
 // answer to it. They are words people spoke, and the API travels the network unencrypted.
 var unlisted = []string{"last_heard", "last_reply"}
 
+// numericState represents unavailable numeric readings as JSON null.
+func numericState(v float32) any {
+	if math.IsNaN(float64(v)) || math.IsInf(float64(v), 0) {
+		return json.RawMessage("null")
+	}
+	return v
+}
+
 // list is every entity the API knows the kind of.
 func (f *Remote) list() []entity {
 	var out []entity
@@ -122,16 +137,16 @@ func (f *Remote) list() []entity {
 		case *esphome.Switch:
 			x.Kind, x.State = "switch", v.Get()
 		case *esphome.Number:
-			x.Kind, x.State, x.Unit = "number", v.Get(), v.Unit
+			x.Kind, x.State, x.Unit = "number", numericState(v.Get()), v.Unit
 			x.Min, x.Max, x.Step = &v.Min, &v.Max, &v.Step
 		case *esphome.Select:
-			x.Kind, x.State, x.Options = "select", v.Get(), v.Options
+			x.Kind, x.State, x.Options = "select", v.Get(), component.OptionsOf(v)
 		case *esphome.Text:
 			x.Kind, x.State = "text", v.Get()
 		case *esphome.Button:
 			x.Kind = "button"
 		case *esphome.Sensor:
-			x.Kind, x.State, x.Unit = "sensor", v.Get(), v.Unit
+			x.Kind, x.State, x.Unit = "sensor", numericState(v.Get()), v.Unit
 		case *esphome.BinarySensor:
 			x.Kind, x.State = "binary_sensor", v.Get()
 		case *esphome.TextSensor:
@@ -214,7 +229,7 @@ func (f *Remote) set(w http.ResponseWriter, id string, body []byte) {
 		}
 	case *esphome.Select:
 		var s string
-		if json.Unmarshal(req.State, &s) != nil || !slices.Contains(v.Options, s) {
+		if json.Unmarshal(req.State, &s) != nil || !slices.Contains(component.OptionsOf(v), s) {
 			bad("one of its options")
 			return
 		}

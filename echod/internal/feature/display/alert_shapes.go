@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/HuskerMinion/techo5/echod/internal/feature/home"
+	"github.com/HuskerMinion/techo5/echod/internal/lib/locale"
 )
 
 // Alert shapes on the rain map, for both screens: a warning's own polygon, or the counties and zones an
@@ -212,22 +213,33 @@ func inkOn(c color.RGBA) color.RGBA {
 // for one still to come, "Until 2:47 PM" for one under way, "In force" when the NWS gives no end.
 // A day is named when it is not today.
 func alertWhen(a home.Alert, now time.Time) string {
-	at := func(t time.Time) string {
-		t = t.Local()
-		if y, m, d := t.Date(); y != now.Year() || m != now.Month() || d != now.Day() {
-			return t.Format("Mon") + " " + clockText(t)
-		}
-		return clockText(t)
-	}
+	at := func(t time.Time) string { return alertAt(t, now) }
 	switch {
 	case !a.Onset.IsZero() && a.Onset.After(now) && !a.Ends.IsZero():
-		return "From " + at(a.Onset) + " until " + at(a.Ends)
+		return fmt.Sprintf(tr("ui_alert_from_until"), at(a.Onset), at(a.Ends))
 	case !a.Onset.IsZero() && a.Onset.After(now):
-		return "From " + at(a.Onset)
+		return fmt.Sprintf(tr("ui_alert_from"), at(a.Onset))
 	case !a.Ends.IsZero():
-		return "Until " + at(a.Ends)
+		return fmt.Sprintf(tr("ui_alert_until"), at(a.Ends))
 	}
-	return "In force"
+	return tr("ui_alert_in_force")
+}
+
+// alertAt is a time on the alert page: the clock, with the day when it is not today.
+func alertAt(t, now time.Time) string {
+	t = t.Local()
+	if y, m, d := t.Date(); y != now.Year() || m != now.Month() || d != now.Day() {
+		return locale.ShortWeekday(t, screenLang()) + " " + clockText(t)
+	}
+	return clockText(t)
+}
+
+// alertIssued is "Issued 10:40 AM", when the alert says when it was issued; "" when it does not.
+func alertIssued(a home.Alert, now time.Time) string {
+	if a.Issued.IsZero() {
+		return ""
+	}
+	return fmt.Sprintf(tr("ui_alert_issued"), alertAt(a.Issued, now))
 }
 
 // otherKinds is how many kinds of alert there are at home besides the first's: the "+N" beside it on

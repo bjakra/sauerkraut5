@@ -3,19 +3,24 @@
 # boot.sh before the network comes up; safe to run again.
 #
 # In on wlan0: Home Assistant's API (6053/tcp), mDNS (5353/udp), SSH (22/tcp; dropbear listens only
-# while the SSH switch is on and a key is set), Sendspin audio (8928/tcp), the setup page and the camera
+# while the SSH switch is on and a key is set), Sendspin audio (8928/tcp), phone casting (8940/tcp; listens only while Cast is on), the setup page and the camera
 # and screen views (8181/tcp; each served only while it is on), AirPlay (5000/tcp, 6001-6010/udp) and
 # Spotify Connect (4070/tcp), the camera over RTSP (8554/tcp), WS-Discovery's searches for it (3702/udp,
 # feature/camstream) and DLNA's SSDP searches (1900/udp, IPv4), and AirPlay 2 (7000/tcp, 319-320/udp, and
 # its senders' own ports, from a chain of its own below),
 # which nothing listens on unless their switches are on; DHCP replies, ping,
-# IPv6 neighbor discovery, and anything answering a connection the device made (calls included). A TCP
+# IPv6 neighbor discovery, and anything answering a connection the device made (calls over TLS included;
+# a plain SIP line's calls come in through a rule echod puts first in INPUT for its server, feature/phone
+# door.go, while the line is open). A TCP
 # segment for a connection that is no longer there is answered with a reset rather than dropped; a new
 # connection to anything else is dropped.
 # Out: everything, as before.
 #
 # Only wlan0 is filtered, from a chain of its own: loopback and any other interface are left as they
-# were, and so are rules anything else keeps. Rescue mode (tools/linux/init) runs none of this, on
+# were, and so are rules anything else keeps. The access point beside wlan0 (ap0) carries nothing until
+# echod's sign-in hotspot opens it (feature/portal), which fences it with chains of its own
+# (TECHO5-AP-IN, TECHO5-AP-FWD, TECHO5-AP-GUARD, TECHO5-AP-NAT) for as long as it is open, and takes
+# them away again; nothing here touches them. Rescue mode (tools/linux/init) runs none of this, on
 # purpose: it is what a unit falls back to, and must stay reachable whatever went wrong.
 #
 # The kernel has iptables but not nftables, so the legacy tools are the ones that work. A rule that
@@ -39,6 +44,7 @@ for T in iptables-legacy ip6tables-legacy; do
 		$T -A $CHAIN -p udp --dport 5353 -j ACCEPT &&
 		$T -A $CHAIN -p tcp --dport 22 -j ACCEPT &&
 		$T -A $CHAIN -p tcp --dport 8928 -j ACCEPT &&
+		$T -A $CHAIN -p tcp --dport 8940 -j ACCEPT &&
 		$T -A $CHAIN -p tcp --dport 8181 -j ACCEPT &&
 		$T -A $CHAIN -p udp --dport 3702 -j ACCEPT &&
 		# feature/streaming pins these (airplay.go, spotify.go).
@@ -57,6 +63,12 @@ if [ -n "$ok" ]; then
 	iptables-legacy -A $CHAIN -p udp --dport 1900 -j ACCEPT &&
 		iptables-legacy -A $CHAIN -p udp --sport 67 --dport 68 -j ACCEPT &&
 		iptables-legacy -A $CHAIN -p icmp -j ACCEPT &&
+		# IGMP (protocol 2): the queries a switch or access point sends to learn who is in which group.
+		# Dropped, the kernel never answered them, and a network that snoops IGMP stopped passing the
+		# SSDP group on to the device after its membership timed out, so controllers' searches no longer
+		# reached it (#779). By number, not by name: a name lookup that failed would end the chain here
+		# and leave Wi-Fi open. IPv6's own (MLD) is ICMPv6, let in next.
+		iptables-legacy -A $CHAIN -p 2 -j ACCEPT &&
 		ip6tables-legacy -A $CHAIN -p ipv6-icmp -j ACCEPT &&
 		ip6tables-legacy -A $CHAIN -p udp --sport 547 --dport 546 -j ACCEPT &&
 		# What is left of a connection the device has already closed: a FIN lost while the network was
@@ -76,7 +88,7 @@ if [ -z "$ok" ]; then
 	echo "techo5-firewall: a rule failed; Wi-Fi left open" >&2
 	exit 1
 fi
-echo "techo5-firewall: Wi-Fi inbound closed except 6053, 5353, 22, 8928, 8181, 5000, 6001-6010, 4070, 8554, 3702" >&2
+echo "techo5-firewall: Wi-Fi inbound closed except 6053, 5353, 22, 8928, 8940, 8181, 5000, 6001-6010, 4070, 8554, 3702" >&2
 
 # AirPlay 2 (feature/streaming), where the image carries its receiver: its session (7000/tcp), nqptp's PTP
 # (319-320/udp), and the event, data and audio ports the receiver opens for each session, which the kernel
@@ -132,7 +144,10 @@ fi
 # which are this house's. By the interface, not by address, so a house numbered in the tailnet's own
 # range (100.64.0.0/10) changes nothing. Made before tailscaled runs: a rule names an interface that
 # need not exist yet. A rule that fails leaves this chain empty too, and says so. NetBird's interface
-# (feature/netbird, docs/netbird.md) goes through the same chain: its client's own firewall is off.
+# goes through the same chain, first in INPUT: NetBird is no longer built in, but the techo5-netbird
+# add-on (docs/netbird.md) runs its client on netbird0 and does not start it without this rule. The
+# client's own firewall, which enforces the owner's access policies, filters under it and can only
+# narrow it.
 TSCHAIN=TECHO5-TS
 tsok=1
 for T in iptables-legacy ip6tables-legacy; do

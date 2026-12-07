@@ -8,6 +8,11 @@ type Security struct {
 	Camera bool `json:"camera_web"`
 	Screen bool `json:"screen_web"`
 
+	// ScreenKey is the secret /screen.png asks for (feature/camera): made when Screen web access is first
+	// turned on, or at start on a device that had it on before there was a key, kept while it is off, and
+	// replaced from the setup page. Like BabyKey, a secret a settings file neither carries nor changes.
+	ScreenKey string `json:"screen_key,omitempty"`
+
 	// TalkBack lets the camera page send the microphones to a camera's speaker (config.TalkBack).
 	TalkBack bool `json:"talk_back,omitempty"`
 
@@ -34,6 +39,11 @@ type Security struct {
 
 	// LockPIN is the settings lock's PIN, salted and hashed (feature/security lock.go); empty for no lock.
 	LockPIN string `json:"lock_pin,omitempty"`
+
+	// LockToOpen has the settings screen itself ask for the PIN before it opens (#799), for a device a
+	// child uses: off, as it always was, the screen opens and only the rows behind the lock ask. Only
+	// while a PIN is set. The device's own, like the rest of Security: a settings file never changes it.
+	LockToOpen bool `json:"lock_to_open,omitempty"`
 
 	// LockFails and LockBlockedUntil are the wrong PINs in a row and the wait they earned, kept here so
 	// that pulling the plug does not start the count over.
@@ -64,6 +74,10 @@ func (w SecurityWriter) LockPIN(v string) error {
 	return w.st.Update(func(c *Config) { c.Security.LockPIN = v })
 }
 
+func (w SecurityWriter) LockToOpen(v bool) error {
+	return w.st.Update(func(c *Config) { c.Security.LockToOpen = v })
+}
+
 func (w SecurityWriter) LockTries(fails int, blockedUntil int64) error {
 	return w.st.Update(func(c *Config) { c.Security.LockFails, c.Security.LockBlockedUntil = fails, blockedUntil })
 }
@@ -89,6 +103,10 @@ const (
 
 func (w SecurityWriter) BabyLight(v string) error {
 	return w.st.Update(func(c *Config) { c.Security.BabyLight = v })
+}
+
+func (w SecurityWriter) ScreenKey(v string) error {
+	return w.st.Update(func(c *Config) { c.Security.ScreenKey = v })
 }
 
 func (w SecurityWriter) BabyKey(v string) error {

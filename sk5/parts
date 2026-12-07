@@ -7,9 +7,6 @@
 #   part <name> required|optional [build tag]
 
 part core required
-change tools/gpu/techo5-gpu.c
-change tools/gpu/build.sh
-change tools/linux/build-mesa.sh
 change echod/internal/hardware/gpu/gpu.go
 change echod/internal/hardware/gpu/gputest/gputest.go
 change echod/internal/hardware/screen/lift.go

@@ -19,7 +19,8 @@
 // counters.) The counters go by where a packet was addressed, not how it came: a router that sends
 // group traffic on to each device as its own (multicast to unicast), or a host on the network that
 // does, keeps the network heard through a broken group key, and the watcher then leaves it be, as it
-// did before.
+// did before. Broadcasts have no such way round, and broadcast.go watches them on their own, Home
+// Assistant connected or not (techo5-dot#45).
 package wifiwatch
 
 import (
@@ -28,6 +29,8 @@ import (
 	"time"
 
 	"github.com/HuskerMinion/techo5/echod/internal/component"
+	"github.com/HuskerMinion/techo5/echod/internal/feature/home"
+	"github.com/HuskerMinion/techo5/echod/internal/feature/media"
 	"github.com/HuskerMinion/techo5/echod/internal/feature/voice"
 	"github.com/HuskerMinion/techo5/echod/internal/lib/wifi"
 )
@@ -84,6 +87,13 @@ type Watch struct {
 	say          func(msg string, args ...any)
 	network      func(context.Context) (ssid string, joined bool)
 	renew        func()
+	held         func() bool // whether a setup or the hotspot holds the link (wifi.Held)
+	streaming    func() bool // whether a phone or computer is streaming to the device now (receiving)
+	hasAddress   func() bool
+	restartDHCP  func()
+
+	noAddressAt  time.Time // when the Wi-Fi was first seen joined with no address; zero while it has one (lease.go)
+	leaseNotTill time.Time // no restart of the DHCP client before this
 
 	sign    string     // signHA once Home Assistant has connected this boot, else signGroup once group traffic was heard
 	heardAt time.Time  // when traffic sent to everyone was last heard
@@ -100,6 +110,7 @@ type Watch struct {
 	ssid string // the network joined at the last look, empty before one was
 
 	mc *multicast // multicast that stops while the link is up (multicast.go)
+	bc *broadcast // broadcasts that stop while the link is up (broadcast.go)
 }
 
 // settle is how long after a reassociation the sign has to be back before it is said that it is not:
@@ -107,7 +118,7 @@ type Watch struct {
 const settle = 2 * time.Minute
 
 func New() *Watch {
-	return &Watch{
+	w := &Watch{
 		now:          time.Now,
 		haConnected:  func() bool { return voice.Get().HomeAssistant() },
 		groupPackets: wifi.GroupPackets,
@@ -116,18 +127,55 @@ func New() *Watch {
 			gw := wifi.Gateway()
 			return gw != nil && wifi.Answers(ctx, gw)
 		},
-		reassociate: wifi.Reassociate,
+		reassociate: rejoiner(wifi.Reassociate, func(ctx context.Context) bool { return wifi.Current(ctx).Connected }, wifi.RefreshRxFilter, func(msg string, args ...any) { slog.Warn(msg, args...) }),
 		evidence:    wifi.Evidence,
 		say:         func(msg string, args ...any) { slog.Warn(msg, args...) },
 		network: func(ctx context.Context) (string, bool) {
 			st := wifi.Current(ctx)
 			return st.SSID, st.Connected
 		},
-		renew: wifi.RenewLease,
-		wait:  firstWait,
-		mc:    newMulticast(),
+		renew:       wifi.RenewLease,
+		held:        wifi.Held,
+		streaming:   receiving,
+		hasAddress:  wifi.HasAddress,
+		restartDHCP: wifi.RestartDHCP,
+		wait:        firstWait,
+		mc:          newMulticast(),
 	}
+	if watchBroadcasts {
+		w.bc = newBroadcast()
+		w.bc.record = w.record
+		// Not straight after this watcher has reassociated: what came of that is still to be seen.
+		w.bc.held = func() bool { return !w.tried.IsZero() && w.now().Sub(w.tried) < settle }
+	}
+	return w
 }
+
+// receiving is whether a track a sender on the network plays here (AirPlay, Spotify Connect, DLNA) is
+// playing now, and sent something audible lately (heardWithin). One paused is not: a sender that paused
+// sends nothing, and says nothing about the link. Nor is one whose sender holds the session open on
+// silence, as a receiver can after its sender's link has gone.
+func receiving() bool {
+	p := media.Get()
+	playing, _ := p.Playing()
+	return playing && overNetwork(p.Receiving()) && heardLately(p.ReceivedAudibleAt(), time.Now())
+}
+
+// heardWithin is how recently a received track has to have sent something audible to count: longer than
+// any quiet passage or gap between songs.
+const heardWithin = time.Minute
+
+// heardLately is whether audio heard at at is recent enough at now.
+func heardLately(at, now time.Time) bool {
+	d := now.Sub(at)
+	return !at.IsZero() && d >= 0 && d < heardWithin // a clock set back makes it look later than now: not heard
+}
+
+// overNetwork is whether the received track named name comes over the network: the receivers' (feature
+// home's Receiver). A phone over Bluetooth (media.BluetoothPrefix) and a video's sound (feature/video)
+// are received tracks too, but say nothing about the Wi-Fi: a phone playing over Bluetooth for hours kept
+// the watchers off for as long.
+func overNetwork(name string) bool { return home.Receiver(name) }
 
 // record puts the link's evidence in the log, which is what a diagnostics download carries: enough
 // to show a rekey was the trigger without anybody having to catch it at the console.
@@ -145,6 +193,7 @@ func (w *Watch) Run(ctx context.Context) error {
 		<-ctx.Done()
 		return nil
 	}
+	wifi.FollowKernel()
 	t := time.NewTicker(every)
 	defer t.Stop()
 	for {
@@ -153,9 +202,24 @@ func (w *Watch) Run(ctx context.Context) error {
 			return nil
 		case <-t.C:
 			w.moved(ctx)
+			w.lease(ctx)
+			if w.held != nil && w.held() {
+				// A setup or the sign-in hotspot holds the link: no watcher reassociates under it, which
+				// on a one-channel radio would take the hotspot down too, as the keeper's moves would.
+				continue
+			}
+			if w.streaming != nil && w.streaming() {
+				// A sender reaching the device is the link working, whatever the signs say: a reassociation
+				// now would only cut its stream for seconds, every hour Home Assistant stays away
+				// (techo5-dot#96). The watchers look again once it stops.
+				continue
+			}
 			w.look(ctx)
 			if w.mc != nil {
 				w.mc.look(ctx)
+			}
+			if w.bc != nil {
+				w.bc.look(ctx)
 			}
 		}
 	}

@@ -44,6 +44,11 @@ var (
 	// read-only.
 	UpdatingPath = StateDir + "/updating"
 
+	// SendspinKeysPath is the device's Sendspin identity and its pairings (feature/sendspin/secure).
+	// Here, not in feature/sendspin, because what looks the device up in Music Assistant by its key id
+	// sits below that package.
+	SendspinKeysPath = StateDir + "/sendspin-keys.json"
+
 	// LinuxDir is where the Linux image installs the daemon, and the fallback when the executable's
 	// own path cannot be read.
 	LinuxDir = "/usr/local/bin"
@@ -124,6 +129,10 @@ var RecordingDir = StateDir + "/recordings"
 
 // WakeClipDir holds the kept wake word clips, a folder for each kind (feature/detect, clips.go).
 var WakeClipDir = StateDir + "/wake-clips"
+
+// WakeClipRAMDir is where clips that are being sent wait instead, when it is on a tmpfs (Linux's /run),
+// so that a clip that only passes through is never written to eMMC (feature/detect, clipsram.go).
+var WakeClipRAMDir = "/run/techo5/wake-clips"
 
 // MAC normalizes an address into the form Home Assistant compares against, and reports "" for
 // anything that would not identify a device. idme writes twelve hex digits with no separators.
@@ -284,6 +293,19 @@ func CutName(name string, n int) string {
 // device's actions after it: esphome.<node>_<action>, with its dashes made underscores.
 func NodeName(name, mac string) string {
 	return strings.TrimRight(CutName(SlugOr(name, mac), LabelMax), "-")
+}
+
+// ActionName is what Home Assistant calls one of the device's actions: esphome.<node>_<action>, the
+// node's dashes made underscores. A message that tells someone to run an action names it this way, so
+// it can be pasted into Developer Tools as it is.
+func ActionName(name, mac, action string) string {
+	return "esphome." + NodeID(name, mac) + "_" + action
+}
+
+// NodeID is the node's name as Home Assistant spells it in the device's entity and action ids: the node
+// name with its dashes made underscores ("living_room").
+func NodeID(name, mac string) string {
+	return strings.ReplaceAll(NodeName(name, mac), "-", "_")
 }
 
 // SlugOr is name's Slug, or, for a name with nothing in it a slug keeps (one in Greek, Cyrillic or

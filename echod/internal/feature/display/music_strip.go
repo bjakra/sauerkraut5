@@ -67,10 +67,28 @@ func (r *renderer) stripButtons() (back, play, next, closeX image.Rectangle) {
 	return back, play, next, closeX
 }
 
+// stripCloseHit is where a tap ends the music from the strip: the X and the corner of the strip it sits
+// in, a finger's width rather than the mark's. The X alone is 34 px on a Show 5, about 4 mm.
+func (r *renderer) stripCloseHit() image.Rectangle {
+	b := r.stripRect()
+	_, _, _, x := r.stripButtons()
+	return image.Rect(x.Min.X-r.s(14), b.Min.Y, b.Max.X, x.Max.Y+r.s(14))
+}
+
 // stripLibrary is the strip's Library button, back to the music library: round like the three, one
 // step on from forward, clear of the X in the corner above.
 func (r *renderer) stripLibrary() image.Rectangle {
 	_, _, next, _ := r.stripButtons()
+	return next.Add(image.Pt(r.s(86), 0))
+}
+
+// stripVolume is the strip's speaker, which opens the volume slider: one step on from Library when the
+// strip has it, else in Library's place.
+func (r *renderer) stripVolume(library bool) image.Rectangle {
+	_, _, next, _ := r.stripButtons()
+	if library {
+		return r.stripLibrary().Add(image.Pt(r.s(86), 0))
+	}
 	return next.Add(image.Pt(r.s(86), 0))
 }
 
@@ -113,7 +131,7 @@ func (r *renderer) musicStrip(s scene) {
 		sub = joinDot(sub, station)
 	}
 	if s.paused {
-		sub = joinDot("Paused", sub)
+		sub = joinDot(tr("drawer_paused"), sub)
 	}
 	back, play, next, closeX := r.stripButtons()
 	tx := art.Max.X + r.s(14)
@@ -136,6 +154,7 @@ func (r *renderer) musicStrip(s scene) {
 	if s.libraryWord != "" {
 		r.transportButton(r.stripLibrary(), "bookshelf", false)
 	}
+	r.transportButton(r.stripVolume(s.libraryWord != ""), "volume-high", false)
 
 	// The cross is the icon font's too, so the strip's small way out is drawn the way every other
 	// control on the screen is.

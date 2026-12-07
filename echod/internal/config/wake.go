@@ -37,6 +37,14 @@ type Wake struct {
 	// KeepClips keeps short clips of the wake word on the device, for training a model on (feature/
 	// detect, clips.go). Off unless chosen, and turning it off deletes what was kept.
 	KeepClips bool `json:"keep_clips,omitempty"`
+
+	// Send uploads each kept clip to a trainer on the home network (wakesend.go). Off unless chosen.
+	Send WakeSend `json:"send,omitzero"`
+
+	// SendDirection puts where each wake word came from on Home Assistant's Wake word direction, on a
+	// board that can tell (feature/detect, direction.go). Off unless chosen: it says where somebody is
+	// in the room, as Motion and Presence detection do, and those are off until turned on too.
+	SendDirection bool `json:"send_direction,omitempty"`
 }
 
 // OnHA is what Home Assistant's wake word engine is asked to do. Both are off unless chosen: either one
@@ -92,6 +100,12 @@ type Stop struct {
 	// at all: the model is left unloaded, so switching it off costs nothing rather than costing a
 	// comparison. There is no separate switch because this is one.
 	Threshold float64 `json:"threshold"`
+
+	// ID is the model listened for as the stop word: empty for the built-in "Stop" that comes with the
+	// daemon, which is the default, or a model from the same library as the wake words (#741), such as a
+	// "Stopp" of one's own trained on German voices. The threshold and everything the stop word does
+	// stay the same whichever it is; only the word listened for changes.
+	ID string `json:"id,omitempty"`
 }
 
 const (
@@ -108,6 +122,10 @@ func defaultStop() Stop {
 
 // Listening reports whether the stop word is being listened for.
 func (s Stop) Listening() bool { return s.Threshold < StopOff }
+
+// ModelID is the model the stop word takes from the wake word library, empty for the built-in one:
+// what has to be kept on the device for it.
+func (s Stop) ModelID() string { return s.ID }
 
 // Hangup is the hang-up word: which word, and the score it has to reach. An empty ID is none, which is
 // the default, so hanging up by voice is something chosen; HangupStop is the stop word, and anything
@@ -168,6 +186,28 @@ func (w CommandWord) On() bool { return w.ID != "" && w.ThresholdAt() < StopOff 
 // What keeps their models on the device (a purge, the setup page's remove) goes by this list.
 func (w Wake) CommandWords() []CommandWord {
 	return []CommandWord{w.VolumeDown, w.VolumeUp, w.NextSong}
+}
+
+// Uses reports whether id is chosen anywhere in Wake: a wake word slot, the stop word, the hang-up word
+// or one of the command words.
+func (w Wake) Uses(id string) bool {
+	if id == "" {
+		return false
+	}
+	for _, s := range w.Words {
+		if s.ID == id {
+			return true
+		}
+	}
+	if w.Stop.ModelID() == id || w.Hangup.ModelID() == id {
+		return true
+	}
+	for _, cw := range w.CommandWords() {
+		if cw.ID == id {
+			return true
+		}
+	}
+	return false
 }
 
 // ThresholdAt is the score the word has to reach.
@@ -347,6 +387,11 @@ func (w StopWriter) Threshold(v float64) error {
 	return w.st.Update(func(c *Config) { c.Wake.Stop.Threshold = v })
 }
 
+// ID is the model listened for as the stop word, empty for the built-in one.
+func (w StopWriter) ID(v string) error {
+	return w.st.Update(func(c *Config) { c.Wake.Stop.ID = v })
+}
+
 // HangupWriter is the hang-up word, which belongs to no slot.
 type HangupWriter struct{ st *Store }
 
@@ -494,24 +539,29 @@ func (w WakeWriter) word(f func(*WakeWord)) error {
 	})
 }
 
-// Delivery is how a spoken reply reaches the device. It is per slot because a local pipeline and a
-// cloud one differ in how long the audio takes to start, so the trade between starting sooner and
-// not gapping is not the same for both.
+// Delivery is when and through what cushion a spoken reply from Home Assistant starts playing. It is per
+// slot because a local pipeline and a cloud one differ in how long the audio takes to start, so the
+// trade between starting sooner and not pausing is not the same for both. The reply itself comes from
+// the url Home Assistant serves it at, at the announcement rate, for every value (#858); Home Assistant
+// streams it over the API only to a device that could not fetch that url (voice.Offer).
 type Delivery string
 
 const (
-	// DeliveryWhole fetches the reply from the url Home Assistant serves it at. It cannot gap and it
-	// says when the audio has ended, which the stream does not.
+	// DeliveryWhole fetches the reply from its url once the agent has written it, and plays it as it
+	// arrives through a fixed cushion (media.AnnounceBuffer), given up on if it stops arriving. The
+	// default. Its name is from when it was the alternative to the stream over the API.
 	DeliveryWhole Delivery = "whole"
 
-	// DeliveryStream takes the reply over the API as it is generated. It starts sooner and it can gap:
-	// the chunks arrive at about the rate they play, so any hiccup splices silence into a word.
+	// DeliveryStream fetches the reply from its url once the agent has written it, as DeliveryWhole
+	// does, and plays it as it arrives through the slot's Reply buffer, the cushion the stream over the
+	// API played through when this was that stream. On a connection that still streams (voice.Offer),
+	// it is that stream.
 	DeliveryStream Delivery = "stream"
 
 	// DeliveryEarly fetches the reply from its url as soon as Home Assistant says it can be, while the
-	// agent is still writing it, and plays it as it arrives. It starts soonest, and it can pause where
-	// the agent is slower than the speech, mostly between sentences, since that is where text to
-	// speech cuts it.
+	// agent is still writing it, and plays it as it arrives through the Reply buffer. It starts
+	// soonest, and it can pause where the agent is slower than the speech, mostly between sentences,
+	// since that is where text to speech cuts it.
 	DeliveryEarly Delivery = "early"
 )
 

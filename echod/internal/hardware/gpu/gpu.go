@@ -31,6 +31,26 @@ import (
 	"github.com/HuskerMinion/techo5/echod/internal/layout"
 )
 
+var (
+	// replyWait bounds one request: a page flip waits for vblank, a 13 MP development is the longest.
+	replyWait = 3 * time.Second
+	// liftWait bounds a lift: at most one frame drawn again and its page flip.
+	liftWait = 500 * time.Millisecond
+)
+
+// kbaseWait is both waits where the GPU is behind Arm's kbase driver (/dev/mali0: the MT8163 Shows and
+// the Spot). A helper that does not answer is stopped (SIGKILL), and its GPU context ended with it; kbase
+// hard-stops a job that runs on after 5 s and resets the GPU, and ending a context while that reset is
+// under way can crash the vendor 4.9 kernel's driver (an oops in kbasep_js_kctx_term, seen on a Spot,
+// 2026-12-06). Waiting past the hard stop lets the helper's job be stopped and answered first.
+const kbaseWait = 8 * time.Second
+
+func init() {
+	if _, err := os.Stat("/dev/mali0"); err == nil {
+		replyWait, liftWait = kbaseWait, kbaseWait
+	}
+}
+
 // helperPath is where the root filesystem puts the helper; the 2nd gen Show 8's carries it and Mesa.
 var helperPath = "/usr/local/bin/techo5-gpu"
 
@@ -52,13 +72,9 @@ const (
 	opLift         = 9
 	opSync         = 10
 
-	// replyWait bounds one request: a page flip waits for vblank, a 13 MP development is the longest.
-	replyWait = 3 * time.Second
 	// helloWait bounds the first reply: the helper compiles its shaders before it answers, which with
 	// an empty shader cache (a new unit, or a Mesa update) takes several seconds.
 	helloWait = 30 * time.Second
-	// liftWait bounds a lift: at most one frame drawn again and its page flip.
-	liftWait = 500 * time.Millisecond
 
 	// maxSide is the most a picture's side can be: the helper refuses more.
 	maxSide = 8192
@@ -90,7 +106,24 @@ var (
 	mu      sync.Mutex
 	running *helper
 	failed  time.Time // when it last could not be started or died; it is not tried again for a while
+	yielded bool      // DRM panel handed to an add-on; ensure refuses until cleared
 )
+
+// SetYielded keeps techo5-gpu from starting or holding /dev/dri/card* while an add-on owns the
+// panel, and clears any failure backoff when the panel returns so Open restarts it at once.
+func SetYielded(on bool) {
+	mu.Lock()
+	defer mu.Unlock()
+	yielded = on
+	if on {
+		if running != nil {
+			running.stop()
+			running = nil
+		}
+	} else {
+		failed = time.Time{}
+	}
+}
 
 // RetryAfter is how long a helper that failed is left alone before it is started again. A variable
 // for tests.
@@ -137,6 +170,9 @@ func Name() string {
 }
 
 func ensure() (*helper, error) {
+	if yielded {
+		return nil, errors.New("gpu: yielded to add-on")
+	}
 	if running != nil {
 		return running, nil
 	}
@@ -225,7 +261,9 @@ func drop(err error) {
 	slog.Warn("gpu: helper dropped, back to the cores", "err", err)
 	running.stop()
 	running = nil
-	failed = time.Now()
+	if !yielded {
+		failed = time.Now()
+	}
 }
 
 // Stop ends the running helper, if there is one, for reason: the panel goes back to the kernel's
@@ -698,6 +736,24 @@ var errNoColor = errors.New("gpu: the panel's pipeline has no such color block")
 // Panel is the panel's size as the helper drives it.
 func (d *Display) Panel() image.Point { return d.panel }
 
+// Lost is whether the helper d last gave its picture to is no longer the one running: it exited, was
+// stopped, or another took its place, which knows nothing of d. The panel is the kernel's console's
+// meanwhile, or the new helper's, until d is presented again. Asks nothing of the helper.
+func (d *Display) Lost() bool {
+	mu.Lock()
+	defer mu.Unlock()
+	h := running
+	if h == nil || d.shown == nil || d.shown.sent != h {
+		return true
+	}
+	select {
+	case <-h.done:
+		return true
+	default:
+		return false
+	}
+}
+
 // Present shows src, the canvas or the staging picture (or a picture of the canvas's size, copied into
 // the staging one), returning once the page flip is done. A helper that was restarted since is given
 // the display again first.
@@ -724,13 +780,27 @@ func (d *Display) PresentAhead(src *image.RGBA) error {
 
 // Sync returns once the frame a PresentAhead began is on the panel, and says if it failed.
 func (d *Display) Sync() error {
-	_, err := doRunning(request{op: opSync}, nil, replyWait)
-	if errors.Is(err, syscall.ENOSYS) || errors.Is(err, ErrNoHelper) {
-		return nil // a helper from before OP_SYNC answers no present ahead; none: nothing to wait for
+	_, h, err := callRunning(request{op: opSync}, nil, replyWait)
+	if errors.Is(err, syscall.ENOSYS) {
+		return nil // a helper from before OP_SYNC answers no present ahead
 	}
-	return err
+	// No helper (ErrNoHelper) is an error too: the frame given ahead went with it.
+	if err != nil {
+		return err
+	}
+	// Another caller may have found the helper gone and started the next one, which knows of no frame
+	// and answers at once: the frame given ahead was the one before's, and is not on the panel.
+	mu.Lock()
+	same := d.shown != nil && d.shown.sent == h
+	mu.Unlock()
+	if !same {
+		return errFrameLost
+	}
+	return nil
 }
 
+// errFrameLost is a frame given ahead to a helper that is gone.
+var errFrameLost = errors.New("gpu: the frame given ahead went with the helper that had it")
 // OP_PRESENT's flags.
 const (
 	presentMeasure = 1

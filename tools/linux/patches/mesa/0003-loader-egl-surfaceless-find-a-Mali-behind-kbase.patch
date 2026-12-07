@@ -8,8 +8,6 @@ platform to enumerate. Try /dev/mali0 when no DRM device took the display,
 and have the loader name panfrost as the driver for such a device (found by
 its name in sysfs, as it answers no DRM ioctl).
 
-Co-Authored-By: Claude <noreply@anthropic.com>
-Claude-Session: https://claude.ai/code/session_01A7tdbX9rySEX8PF9LVaYr5
 ---
  src/egl/drivers/dri2/platform_surfaceless.c | 47 +++++++++++++++++++++
  src/loader/loader.c                         | 41 ++++++++++++++++++

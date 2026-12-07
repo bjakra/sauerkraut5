@@ -15,7 +15,8 @@ import (
 // answer on a card of frosted glass a little above the middle. A turn opens with a gold globe at the
 // right edge and a wave of pink crossing the screen, frosting the page as it goes. Under the same
 // conditions as the cue light, and the words under the same as the captions (cueOver); a tap on the
-// card puts it away, as a tap on the captions does.
+// card puts it away, as a tap on the captions does. An answer longer than the card scrolls on it with
+// the voice, by the same reckoning of how much has been said (voice.Spoken) as the Classic pages.
 
 // rainbowFrame is how often Rainbow is drawn again while it moves, from the start of one frame to the
 // next: the other turn screens' pace (eqFrame). A frame that takes longer is followed after
@@ -34,11 +35,13 @@ func rainbowHere(s scene) bool { return rainbowOn() && !s.redClockFace() && !nig
 // whether the page kept under it will do (rainbowKept); rainbowTurn draws it over the page.
 func (r *renderer) rainbowBegin(s scene) {
 	r.rainbow.Prepare(r.w, r.h)
+	r.rainbow.SetAside(r.packOverBeside()) // the card at the left for an add-on's pictures at its right
 	light, words := cueOver(s)
 	var t rainbow.Turn
 	if light {
-		t = rainbow.Turn{Phase: s.cue, Heard: s.heard, Reply: s.reply}
-		if !words {
+		t = rainbow.Turn{Phase: s.cue, Heard: s.heard, Reply: s.reply, Said: s.said}
+		if !words || s.failed != "" || r.packOverWordsNone() {
+			// A failed request's line is the plain captions' (turnCue): the card has no words then.
 			t.Heard, t.Reply = "", ""
 		}
 		if t.Phase == "listening" || t.Phase == "replying" {
@@ -56,17 +59,25 @@ type rainbowPageKey struct {
 	second                                                     int64
 	dash, sheet, weather, drawer, calendar, deck, alert, strip bool
 	tess                                                       int
+	addonID                                                    string
+	addonHeld                                                  bool
+	addonRev                                                   uint64
 }
 
 func rainbowKeyOf(s scene) (rainbowPageKey, bool) {
 	// Nor a page the light before an alarm, an answer to a press on that page's button, or anything
 	// skipOccluded names is laid over: those come and go by themselves, and a kept copy of one carries
 	// a button, a line or a card from a frame that is no longer on the screen (skipCacheable).
-	quiet := !s.showCamera && !s.showRadar && !s.showVolume && skipCacheable(s)
-	return rainbowPageKey{
+	// Nor a page with a finger's press on it, which is gone a moment later.
+	quiet := !s.showCamera && !s.showRadar && !s.showVolume && skipCacheable(s) && !s.press.on
+	k := rainbowPageKey{
 		second: s.now.Unix(), dash: s.showDash, sheet: s.showSheet, weather: s.showWeather, drawer: s.showDrawer,
 		calendar: s.showCalendar, deck: s.showDeck, alert: s.showAlert, strip: s.strip, tess: s.tessPage,
-	}, quiet
+	}
+	if s.addonPage != nil {
+		k.addonID, k.addonHeld, k.addonRev = s.addonPage.id, s.addonPage.held, s.addonPage.sc.Rev
+	}
+	return k, quiet
 }
 
 // rainbowKept puts the page kept under Rainbow back on the screen, if it is still the page s shows,
@@ -112,6 +123,7 @@ func (r *renderer) rainbowTurn(s scene) {
 	}
 	r.rainbowReused = false
 	at := r.rainbowFinish(s, rainbow.Faces{Heard: r.tiny, Reply: r.small}) // on the GPU where it can be (rainbow_gpu.go)
+	r.packOverRainbow(s, at) // an add-on's pictures over the turn (render_pack_over.go)
 	r.setCaptionsAt(at)
 	if !r.rainbow.Busy() && !r.rainbow.Active() {
 		r.rainbowPageOK = false

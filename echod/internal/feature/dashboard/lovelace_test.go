@@ -4,6 +4,8 @@ package dashboard
 
 import (
 	"encoding/json"
+	"image/color"
+	"strconv"
 	"testing"
 
 	"github.com/HuskerMinion/techo5/echod/internal/lib/hass"
@@ -408,6 +410,199 @@ func TestTileGridOptions(t *testing.T) {
 	for i, w := range want {
 		if tiles[i].Wide != w.wide || tiles[i].High != w.high {
 			t.Errorf("tile %d (%s): wide %v high %d, want %v %d", i, tiles[i].Name, tiles[i].Wide, tiles[i].High, w.wide, w.high)
+		}
+	}
+}
+
+// A Mushroom template card is laid out as a tile card with the same YAML is: grid_options set its
+// width and height, and its icon_color shows even while its light is off, as Mushroom shows it.
+// With neither, it stays a plain half-width tile (#665).
+func TestATemplateCardTakesItsGridOptionsAndColor(t *testing.T) {
+	var cards []any
+	if err := json.Unmarshal([]byte(`[
+		{"type": "custom:mushroom-template-card", "entity": "weather.home", "primary": "Weather",
+		 "tap_action": {"action": "navigate", "navigation_path": "/kitchen/weather"}, "grid_options": {"columns": 12}},
+		{"type": "custom:mushroom-template-card", "entity": "light.porch", "primary": "Porch", "icon_color": "amber",
+		 "grid_options": {"columns": "full", "rows": 2}},
+		{"type": "custom:mushroom-template-card", "primary": "Note", "secondary": "No entity"}
+	]`), &cards); err != nil {
+		t.Fatal(err)
+	}
+	c := &compiler{seen: map[string]bool{}, need: needs{graphs: map[string]int{}}}
+	l := &lovelaceSource{sects: [][]node{c.cards(cards)}}
+	states := map[string]hass.LiveEntity{
+		"weather.home": {ID: "weather.home", State: "sunny", Attrs: map[string]any{}},
+		"light.porch":  {ID: "light.porch", State: "off", Attrs: map[string]any{}},
+	}
+	secs := l.sections(look{states: states})
+	var tiles []Tile
+	for _, s := range secs {
+		for _, b := range s.Blocks {
+			tiles = append(tiles, b.Tiles...)
+		}
+	}
+	if len(tiles) != 3 {
+		t.Fatalf("%d tiles, want 3: %+v", len(tiles), secs)
+	}
+	if w := tiles[0]; !w.Wide || w.High != 0 || w.Tap == nil || w.Tap.View == "" {
+		t.Errorf("columns 12: wide %v high %d tap %+v, want the whole width and its own tap", w.Wide, w.High, w.Tap)
+	}
+	if p := tiles[1]; !p.Wide || p.High != 2 || p.Color.A == 0 {
+		t.Errorf("full, 2 rows, amber: wide %v high %d color %v", p.Wide, p.High, p.Color)
+	}
+	if n := tiles[2]; n.Wide || n.High != 0 || n.Color.A != 0 {
+		t.Errorf("no grid_options or color: wide %v high %d color %v, want a plain tile", n.Wide, n.High, n.Color)
+	}
+}
+
+// A template card's color may be a template, as its words and icon are: it is rendered with them,
+// and its result read as any color is. A fixed color is drawn as before and asks for no template; a
+// result that is empty or not a color leaves the tile its usual color (#788).
+func TestATemplateCardsColorMayBeATemplate(t *testing.T) {
+	uv := `{% set u = states('sensor.uv_index') | float(0) %}{{ 'green' if u < 2.5 else 'red' }}`
+	var cards []any
+	if err := json.Unmarshal([]byte(`[
+		{"type": "custom:mushroom-template-card", "entity": "sensor.uv_index", "primary": "UV now", "color": `+strconv.Quote(uv)+`},
+		{"type": "custom:mushroom-template-card", "primary": "Old style", "icon_color": "{{ 'deep-orange' }}"},
+		{"type": "custom:mushroom-template-card", "primary": "Fixed", "icon_color": "amber"},
+		{"type": "custom:mushroom-template-card", "primary": "Not a color", "color": "{{ 'sparkly' }}"},
+		{"type": "custom:mushroom-template-card", "primary": "Empty", "color": "{{ '' }}", "icon_color": "blue"}
+	]`), &cards); err != nil {
+		t.Fatal(err)
+	}
+	c := &compiler{seen: map[string]bool{}, need: needs{graphs: map[string]int{}}}
+	l := &lovelaceSource{sects: [][]node{c.cards(cards)}}
+	if len(c.need.templates) != 4 {
+		t.Fatalf("%d templates, want 4, one for each templated color: %+v", len(c.need.templates), c.need.templates)
+	}
+	if v := c.need.templates[0].vars["entity"]; v != "sensor.uv_index" {
+		t.Errorf("the color template's entity is %v, want the card's", v)
+	}
+	rendered := map[int]string{1: " green\n", 2: "deep-orange", 3: "sparkly", 4: ""}
+	states := map[string]hass.LiveEntity{"sensor.uv_index": {ID: "sensor.uv_index", State: "1.2", Attrs: map[string]any{}}}
+	tilesNow := func() []Tile {
+		var tiles []Tile
+		for _, s := range l.sections(look{states: states, rendered: rendered}) {
+			for _, b := range s.Blocks {
+				tiles = append(tiles, b.Tiles...)
+			}
+		}
+		return tiles
+	}
+	tiles := tilesNow()
+	if len(tiles) != 5 {
+		t.Fatalf("%d tiles, want 5", len(tiles))
+	}
+	want := []color.RGBA{haColors["green"], haColors["deep-orange"], haColors["amber"], {}, haColors["blue"]}
+	for i, w := range want {
+		if tiles[i].Color != w {
+			t.Errorf("%s: color %v, want %v", tiles[i].Name, tiles[i].Color, w)
+		}
+	}
+
+	// The UV reading moves on, and the template's new result is drawn.
+	rendered[1] = "red"
+	if got := tilesNow()[0].Color; got != haColors["red"] {
+		t.Errorf("after the reading changed: %v, want red", got)
+	}
+}
+
+// A card that hides its state (a tile's hide_state, a button's show_state: false) shows the name and
+// the icon only, the icon still lit by the state; one that doesn't keeps its value (#821).
+func TestHiddenState(t *testing.T) {
+	var cards []any
+	if err := json.Unmarshal([]byte(`[
+	  {"type": "tile", "entity": "light.hidden", "hide_state": true},
+	  {"type": "button", "entity": "light.button", "show_state": false},
+	  {"type": "tile", "entity": "light.shown"}
+	]`), &cards); err != nil {
+		t.Fatal(err)
+	}
+	c := &compiler{seen: map[string]bool{}, need: needs{graphs: map[string]int{}}}
+	l := &lovelaceSource{sects: [][]node{c.cards(cards)}}
+	on := func(id string) hass.LiveEntity {
+		return hass.LiveEntity{ID: id, State: "on", Attrs: map[string]any{"friendly_name": id}}
+	}
+	lk := look{states: map[string]hass.LiveEntity{"light.hidden": on("light.hidden"), "light.button": on("light.button"),
+		"light.shown": on("light.shown")}, width: 960}
+	got := map[string]Tile{}
+	for _, s := range l.sections(lk) {
+		for _, b := range s.Blocks {
+			for _, tl := range b.Tiles {
+				got[tl.Name] = tl
+			}
+		}
+	}
+	for _, id := range []string{"light.hidden", "light.button"} {
+		if tl, ok := got[id]; !ok || tl.Value != "" || !tl.On {
+			t.Errorf("%s: %+v, want no value and still on", id, tl)
+		}
+	}
+	if tl := got["light.shown"]; tl.Value == "" {
+		t.Errorf("light.shown lost its value: %+v", tl)
+	}
+}
+
+// Sensor and history-graph cards read grid_options.rows (capped at four) and color the same way tiles
+// do. In a history-graph card each entity entry may set its own color, falling back to the card's
+// color and then to the theme's accent (zero color), and the card's rows are shared across its graphs.
+func TestGraphGridOptionsAndColor(t *testing.T) {
+	var cards []any
+	if err := json.Unmarshal([]byte(`[
+	  {"type": "sensor", "entity": "sensor.room", "name": "Room", "color": "teal", "grid_options": {"rows": 2}},
+	  {"type": "sensor", "entity": "sensor.attic", "name": "Attic", "color": "#22aa66", "grid_options": {"rows": 9}},
+	  {"type": "sensor", "entity": "sensor.plain", "name": "Plain"},
+	  {"type": "history-graph", "color": "amber", "grid_options": {"rows": 3}, "entities": [
+	    {"entity": "sensor.room", "name": "Custom", "color": "blue"},
+	    {"entity": "sensor.attic", "name": "Inherited"},
+	    "sensor.plain"
+	  ]},
+	  {"type": "history-graph", "grid_options": {"rows": 4}, "entities": [
+	    {"entity": "sensor.room", "name": "Pair A"},
+	    {"entity": "sensor.attic", "name": "Pair B"}
+	  ]},
+	  {"type": "history-graph", "entities": ["sensor.plain"]}
+	]`), &cards); err != nil {
+		t.Fatal(err)
+	}
+	c := &compiler{seen: map[string]bool{}, need: needs{graphs: map[string]int{}}}
+	l := &lovelaceSource{sects: [][]node{c.cards(cards)}}
+	states := map[string]hass.LiveEntity{
+		"sensor.room":  {ID: "sensor.room", State: "72", Attrs: map[string]any{"friendly_name": "Room", "unit_of_measurement": "°F"}},
+		"sensor.attic": {ID: "sensor.attic", State: "85", Attrs: map[string]any{"friendly_name": "Attic", "unit_of_measurement": "°F"}},
+		"sensor.plain": {ID: "sensor.plain", State: "45", Attrs: map[string]any{"friendly_name": "Plain", "unit_of_measurement": "%"}},
+	}
+	var graphs []Graph
+	for _, s := range l.sections(look{states: states}) {
+		for _, b := range s.Blocks {
+			if b.Graph != nil {
+				graphs = append(graphs, *b.Graph)
+			}
+		}
+	}
+	if len(graphs) != 9 {
+		t.Fatalf("got %d graphs, want 9", len(graphs))
+	}
+	want := []struct {
+		name  string
+		high  int
+		color color.RGBA
+	}{
+		{"Room", 2, haColors["teal"]},
+		{"Attic", 4, color.RGBA{0x22, 0xaa, 0x66, 255}},
+		{"Plain", 0, color.RGBA{}},
+		{"Custom", 1, haColors["blue"]},
+		{"Inherited", 1, haColors["amber"]},
+		{"Plain", 1, haColors["amber"]},
+		{"Pair A", 2, color.RGBA{}},
+		{"Pair B", 2, color.RGBA{}},
+		{"Plain", 0, color.RGBA{}},
+	}
+	for i, w := range want {
+		g := graphs[i]
+		if g.Name != w.name || g.High != w.high || g.Color != w.color {
+			t.Errorf("graph %d (%s): high %d color %v, want name %s high %d color %v",
+				i, g.Name, g.High, g.Color, w.name, w.high, w.color)
 		}
 	}
 }

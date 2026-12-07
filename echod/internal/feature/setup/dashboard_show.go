@@ -13,6 +13,7 @@ import (
 
 	"github.com/HuskerMinion/techo5/echod/internal/config"
 	"github.com/HuskerMinion/techo5/echod/internal/feature/dashboard"
+	"github.com/HuskerMinion/techo5/echod/internal/lib/hass"
 )
 
 // dashboardSection is where a streamed dashboard comes from: the dashcast server's address and the key
@@ -20,22 +21,37 @@ import (
 // an action by hand. The key once saved is never shown again, only whether there is one.
 func dashboardSection(w http.ResponseWriter, token string) {
 	d := config.Get().Dashboard
-	keyNote := "No key saved yet."
-	if d.Key != "" {
-		keyNote = "A key is saved. Leave this empty to keep it."
-	}
-	fmt.Fprint(w, `<fieldset><legend>Dashboard server</legend><form method="post" action="/setup/save">`)
-	hidden(w, token, "dashboard", "connections")
-	fmt.Fprintf(w, `<label for="dashaddr">Address</label>
+	sectionOpen(w, "dashboard", tr("web_dashboard_server_title"), dashboardServerSummary(d, lastCheck.Load())...)
+	fmt.Fprint(w, `<form method="post" action="/setup/save">`)
+	hidden(w, token, "dashboard")
+	fmt.Fprintf(w, `<label for="dashaddr">%s</label>
 	 <input id="dashaddr" name="address" value="%s" placeholder="192.168.1.20:9555" autocomplete="off">
-	 <label for="dashkey">Key</label>
-	 <input id="dashkey" name="key" type="password" autocomplete="off">
-	 <p class="note">%s</p>%s
-	 <p class="note">Only for a <strong>streamed</strong> dashboard, which a dashcast server draws: set
-	  <strong>Dashboard</strong> to <strong>Streamed</strong> under Screen &amp; Photos or in Home Assistant.
-	  A dashboard drawn on the device needs no server.</p>
-	 <p><button type="submit">Save</button></p></form></fieldset>`,
-		html.EscapeString(d.Server), html.EscapeString(keyNote), checkNote(d.Server))
+	 %s%s
+	 <p class="note">%s</p>
+	 <p><button type="submit">%s</button></p></form>`,
+		tr("web_dashboard_address"), html.EscapeString(d.Server), secretField("dashkey", tr("web_dashboard_key"), "key", d.Key != "", ""),
+		checkNote(d.Server), tr("web_dashboard_server_note"), tr("web_save"))
+	sectionClose(w)
+}
+
+// dashboardServerSummary is the line on the shut card: whether a server is set, whether it has a key,
+// and what the last save's check found of it. The key is never said.
+func dashboardServerSummary(d config.Dashboard, c *serverCheck) []string {
+	if d.Server == "" {
+		return []string{tr("web_dashboard_not_set_up")}
+	}
+	out := []string{tr("web_dashboard_set_up")}
+	if d.Key == "" {
+		out = append(out, tr("web_dashboard_sum_no_key"))
+	}
+	if c != nil && strings.Contains(c.said, d.Server) {
+		if c.ok {
+			out = append(out, tr("web_dashboard_sum_working"))
+		} else {
+			out = append(out, tr("web_dashboard_sum_not_working"))
+		}
+	}
+	return out
 }
 
 // serverCheck is the dashboard server as the last save found it (dashboard.Check).
@@ -55,97 +71,125 @@ func checkNote(server string) string {
 	if c == nil || server == "" || !strings.Contains(c.said, server) {
 		return ""
 	}
-	mark := "Not working"
+	mark := tr("web_dashboard_not_working")
 	if c.ok {
-		mark = "Working"
+		mark = tr("web_dashboard_working")
 	}
 	return fmt.Sprintf(`
-	 <p class="note"><strong>%s</strong> (checked at %s, on Save): %s</p>`, mark, c.at.Format("3:04 PM"), html.EscapeString(c.said))
+	 <p class="note">%s</p>`, trf("web_dashboard_checked_s_s_s", mark, c.at.Format("3:04 PM"), html.EscapeString(c.said)))
 }
 
-// dashboardPanelSection is the dashboard as a panel by a door wants it, on the Screen & Photos tab:
+// dashboardPanelSection is the dashboard as a panel by a door wants it, on the Screen tab:
 // whether there is one and how it is shown, whether it stands in for the clock, how big its tiles are
 // and how they are laid out on the Show, and how long one opened by hand stays up. The same settings are in Home Assistant;
 // which dashboard to show is there too, where the list of them is.
 func dashboardPanelSection(w http.ResponseWriter, token string) {
 	d := config.Get().Dashboard
-	fmt.Fprint(w, `<fieldset><legend>Dashboard</legend><form method="post" action="/setup/save">`)
-	hidden(w, token, "dashpanel", "photos")
-	fmt.Fprint(w, `<label for="dashmode">Dashboard</label><select id="dashmode" name="mode">`)
+	sectionOpen(w, "dashpanel", tr("web_dashboard_title"), dashboardPanelSummary(dashboard.Get().Mode(), d.Idle)...)
+	fmt.Fprint(w, `<form method="post" action="/setup/save">`)
+	hidden(w, token, "dashpanel")
+	fmt.Fprintf(w, `<label for="dashmode">%s</label><select id="dashmode" name="mode">`, tr("web_dashboard_title"))
 	for _, m := range dashboard.Modes() {
 		// The mode in force, as the dashboard reads it: one this device does not have is Off here too.
-		fmt.Fprintf(w, `<option value="%s"%s>%s</option>`, m, selected(m == dashboard.Get().Mode()), html.EscapeString(m.Label()))
+		fmt.Fprintf(w, `<option value="%s"%s>%s</option>`, m, selected(m == dashboard.Get().Mode()), html.EscapeString(opt(m.Label())))
 	}
 	fmt.Fprint(w, `</select>`)
 	if dashboard.HasTiles() {
-		fmt.Fprint(w, `<label for="dashtiles">Tiles</label><select id="dashtiles" name="tiles">`)
+		fmt.Fprintf(w, `<label for="dashtiles">%s</label><select id="dashtiles" name="tiles">`, tr("web_dashboard_tiles"))
 		now := dashboard.Tiles()
 		for _, l := range dashboard.TilesChoices() {
-			fmt.Fprintf(w, `<option%s>%s</option>`, selected(l == now), html.EscapeString(l))
+			fmt.Fprintf(w, `<option value="%s"%s>%s</option>`, html.EscapeString(l), selected(l == now), html.EscapeString(opt(l)))
 		}
 		fmt.Fprint(w, `</select>`)
-		fmt.Fprint(w, `<label for="dashlayout">Tile layout</label><select id="dashlayout" name="layout">`)
+		fmt.Fprintf(w, `<label for="dashlayout">%s</label><select id="dashlayout" name="layout">`, tr("web_dashboard_tile_layout"))
 		layout := dashboard.Layout()
 		for _, l := range dashboard.LayoutChoices() {
-			fmt.Fprintf(w, `<option%s>%s</option>`, selected(l == layout), html.EscapeString(l))
+			fmt.Fprintf(w, `<option value="%s"%s>%s</option>`, html.EscapeString(l), selected(l == layout), html.EscapeString(opt(l)))
 		}
 		fmt.Fprint(w, `</select>`)
 	}
-	fmt.Fprint(w, `<label for="dashback">Back to the clock after</label><select id="dashback" name="back">`)
+	fmt.Fprintf(w, `<label for="dashback">%s</label><select id="dashback" name="back">`, tr("web_dashboard_back_after"))
 	now := dashboard.Back()
 	for _, l := range dashboard.BackChoices() {
-		fmt.Fprintf(w, `<option%s>%s</option>`, selected(l == now), html.EscapeString(l))
+		fmt.Fprintf(w, `<option value="%s"%s>%s</option>`, html.EscapeString(l), selected(l == now), html.EscapeString(opt(l)))
 	}
 	tesseraNote := ""
 	if slices.Contains(dashboard.Modes(), config.DashboardTessera) {
-		tesseraNote = ` <strong>Tessera</strong> shows the layout the Tessera add-on sends, with
-	  <strong>Tessera screen</strong> on in Home Assistant.`
+		tesseraNote = " " + tr("web_dashboard_tessera_note")
 	}
 	idle := ""
 	if d.Idle {
 		idle = " checked"
 	}
+	handle := ""
+	if dashboard.HasTiles() { // the Show draws the handle; the Spot's dashboard has none
+		handle = `<p><label><input type="checkbox" name="handle" value="yes" style="width:auto"` + checked(dashboard.Handle()) +
+			`> ` + tr("web_dashboard_show_handle") + `</label> <span class="note">` + tr("web_dashboard_handle_hidden") + `</span></p>`
+	}
 	fmt.Fprintf(w, `</select>
-	 <p><label><input type="checkbox" name="idle" value="yes" style="width:auto"%s> Show it in place of the clock when idle</label></p>
-	 <p class="note"><strong>Drawn on the device</strong> needs nothing else. <strong>Streamed</strong> needs a
-	  dashcast server, set under Connections.%s <strong>Back to the clock after</strong> is for a dashboard
-	  opened by hand; one Home Assistant shows stays until it is hidden.</p>
-	 <p><button type="submit">Save</button></p></form></fieldset>`, idle, tesseraNote)
+	 <p><label><input type="checkbox" name="idle" value="yes" style="width:auto"%s> %s</label></p>
+	 %s
+	 <p class="note">%s%s %s</p>
+	 %s`, idle, tr("web_dashboard_idle"), handle, tr("web_dashboard_modes_note"), tesseraNote, tr("web_dashboard_back_note"), tokenNote())
+	alsoOnRow(w, token, "dashpanel")
+	fmt.Fprintf(w, `<p><button type="submit">%s</button></p></form>`, tr("web_save"))
+	sectionClose(w)
 }
+
+// tokenNote says whether the device has the Home Assistant access a drawn dashboard is read with, and
+// if not, where it gets one: Connect to Home Assistant on the Network tab (ha_signin.go). People who
+// went looking for a token field here found none (#551).
+func tokenNote() string {
+	if hass.Get().Ready() {
+		return `<p class="note">` + trf("web_dashboard_has_access_s", haAccessLink) + `</p>`
+	}
+	return `<p class="bad">` + tr("web_dashboard_no_access") + `</p>
+	 <p class="note">` + trf("web_dashboard_connect_s", haAccessLink) + `</p>`
+}
+
+// haAccessLink is the address of Connect to Home Assistant on the Network tab, for tokenNote's words.
+const haAccessLink = "/setup?tab=network&amp;open=haaccess#sec-haaccess"
 
 // saveDashboardPanel keeps what dashboardPanelSection asked, refusing a choice the page did not offer.
 func saveDashboardPanel(r *http.Request) string {
 	f := dashboard.Get()
 	mode := config.DashboardMode(r.PostFormValue("mode"))
 	if !slices.Contains(dashboard.Modes(), mode) {
-		return "that is not a way this device shows a dashboard"
+		return tr("web_dashboard_not_a_mode")
 	}
 	back := r.PostFormValue("back")
 	if !slices.Contains(dashboard.BackChoices(), back) {
-		return "that is not a time the dashboard can stay up"
+		return tr("web_dashboard_not_a_back")
 	}
 	tiles, layout := "", ""
 	if dashboard.HasTiles() {
 		tiles = r.PostFormValue("tiles")
 		if !slices.Contains(dashboard.TilesChoices(), tiles) {
-			return "that is not a tile size this device has"
+			return tr("web_dashboard_not_a_tile_size")
 		}
 		// A form from before the setting, or one that leaves it out, leaves it as it is.
 		if posted, ok := r.PostForm["layout"]; ok && len(posted) > 0 {
 			layout = posted[0]
 			if !slices.Contains(dashboard.LayoutChoices(), layout) {
-				return "that is not a tile layout this device has"
+				return tr("web_dashboard_not_a_layout")
 			}
 		}
 	}
 	if mode != f.Mode() {
 		if err := f.ChooseMode(mode); err != nil {
-			return "could not save it: " + err.Error()
+			return trf("web_dashboard_could_not_save_s", err.Error())
 		}
 	}
 	if on := r.PostFormValue("idle") == "yes"; on != f.Idle() {
 		if err := f.ChooseIdle(on); err != nil {
-			return "could not save it: " + err.Error()
+			return trf("web_dashboard_could_not_save_s", err.Error())
+		}
+	}
+	if dashboard.HasTiles() {
+		if on := r.PostFormValue("handle") == "yes"; on != dashboard.Handle() {
+			if err := f.ChooseHandle(on); err != nil {
+				return trf("web_dashboard_could_not_save_s", err.Error())
+			}
 		}
 	}
 	if back != dashboard.Back() {
@@ -170,7 +214,7 @@ func saveDashboard(r *http.Request) string {
 		key = config.Get().Dashboard.Key
 	}
 	if err := dashboard.Get().SetServer(addr, key); err != nil {
-		return "could not save it: " + err.Error()
+		return trf("web_dashboard_could_not_save_s", err.Error())
 	}
 	// Tried at once, so a wrong address or key is said here rather than found as an empty screen.
 	d := config.Get().Dashboard
@@ -181,7 +225,20 @@ func saveDashboard(r *http.Request) string {
 	said, ok := dashboard.Check(d.Server, d.Key)
 	lastCheck.Store(&serverCheck{said: said, ok: ok, at: time.Now()})
 	if !ok {
-		return "Saved, but " + strings.ToLower(said[:1]) + said[1:]
+		return trf("web_dashboard_saved_but_s", strings.ToLower(said[:1])+said[1:])
 	}
 	return ""
+}
+
+// dashboardPanelSummary is the line on the shut card: how the dashboard is shown, or Off, and whether
+// it stands in for the clock.
+func dashboardPanelSummary(mode config.DashboardMode, idle bool) []string {
+	if mode == config.DashboardOff {
+		return []string{tr("web_off")}
+	}
+	out := []string{opt(mode.Label())}
+	if idle {
+		out = append(out, tr("web_dashboard_sum_in_place_of_clock"))
+	}
+	return out
 }

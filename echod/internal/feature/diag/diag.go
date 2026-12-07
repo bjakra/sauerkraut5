@@ -28,6 +28,7 @@ import (
 	"github.com/HuskerMinion/techo5/echod/internal/hardware/speaker"
 	"github.com/HuskerMinion/techo5/echod/internal/layout"
 	"github.com/HuskerMinion/techo5/echod/internal/lib/bootreason"
+	"github.com/HuskerMinion/techo5/echod/internal/lib/safe"
 	"github.com/HuskerMinion/techo5/echod/internal/lib/wake"
 	"github.com/HuskerMinion/techo5/echod/internal/update"
 )
@@ -55,6 +56,12 @@ type Diag struct {
 	cached *esphome.Sensor
 	free   *esphome.Sensor
 	purge  *esphome.Button
+	// flash is the eMMC's own report of its wear and what has been written to it since boot.
+	flash *flash
+	// fs is userdata's ext4 error count and next-boot check button, where /data is ext4.
+	fs *fsHealth
+	// house is whether a house word is set, and nothing more about it.
+	house *houseWord
 
 	// restart is the daemon restarting on request: the way out of a state nothing else clears, without
 	// pulling the plug.
@@ -77,6 +84,7 @@ type Diag struct {
 	booted            *esphome.TextSensor
 	lux               *esphome.Sensor
 	lensCover         *esphome.BinarySensor
+	bootImage         *esphome.BinarySensor // nil where there is nothing to report (bootimage_dot.go)
 	roomLevel         *esphome.Sensor
 	roomFloor         *esphome.Sensor
 
@@ -120,7 +128,7 @@ var (
 
 func Get() *Diag {
 	once.Do(func() {
-		shared = &Diag{wake: make(chan struct{}, 1)}
+		shared = &Diag{wake: make(chan struct{}, 1), house: newHouseWord()}
 		shared.storage()
 		shared.hardware()
 		shared.radio()
@@ -154,6 +162,12 @@ func (d *Diag) Entities() []esphome.Entity {
 	if _, ok := bootreason.Last(); ok {
 		out = append(out, d.bootReason)
 	}
+	if d.bootImage != nil {
+		out = append(out, d.bootImage)
+	}
+	out = append(out, d.flash.entities()...)
+	out = append(out, d.fs.entities()...)
+	out = append(out, d.house.sensor)
 	// An app on a tablet may not read /proc/stat; a sensor that could never have a value is left out.
 	if _, _, ok := (metrics.Reader{}).CPUTime(); ok {
 		out = append(out, d.cpu)
@@ -276,6 +290,7 @@ func (d *Diag) soon() {
 // until Home Assistant asks, so a device that waited would report nothing at all until then — and a
 // restart is exactly when somebody is looking.
 func (d *Diag) Run(ctx context.Context) error {
+	safe.Go("lux as it changes", func() { d.followLux(ctx) })
 	for {
 		d.Sample()
 
@@ -524,6 +539,9 @@ func (d *Diag) storage() {
 			update.Restart("restart button")
 		},
 	}
+
+	d.flash = newFlash(metrics.Reader{})
+	d.fs = newFSHealth()
 }
 
 // radio builds what the wireless side reports: the link, what it carries, and what the Bluetooth
@@ -598,7 +616,8 @@ func (d *Diag) hardware() {
 
 	// Sampled with everything else, so at the default interval this shows the room's resting level rather
 	// than tracking speech. That is the number worth having: the sensitivity is set as a distance above
-	// the floor, and both sides of it are here.
+	// the floor, and both sides of it are here. The floor is the room's own, which on a quiet Dot, Echo 2
+	// or Spot is well under the least the level counts from (mic.Source.Floor, #377).
 	room := func(id, name, icon string) *esphome.Sensor {
 		return &esphome.Sensor{
 			Base: esphome.Base{
@@ -659,6 +678,23 @@ func (d *Diag) hardware() {
 			Category: esphome.CategoryDiagnostic,
 		},
 		DeviceClass: "timestamp",
+	}
+
+	// A Dot whose boot image leaves a window where a boot cut short ends in Fire OS: Home Assistant
+	// shows it as an update to install, which tools/update-boot.py does (bootimage_dot.go). Only where
+	// the boot image's first breadcrumb could be read, and read once: it is this boot's.
+	if known, old := bootImageOld(); known {
+		d.bootImage = &esphome.BinarySensor{
+			Base: esphome.Base{
+				ObjectID: "boot_image_update", Name: "Boot image update", Icon: "mdi:chip",
+				Category: esphome.CategoryDiagnostic,
+			},
+			DeviceClass: "update",
+		}
+		d.bootImage.Set(old)
+		if old {
+			slog.Warn("boot image: out of date; a boot cut short can leave the next power-on in Fire OS. tools/update-boot.py updates it")
+		}
 	}
 
 	// Where the room's brightness is read from. A file under iio or an als_lux is preferred when the
@@ -738,6 +774,7 @@ func (d *Diag) Measure() {
 // cache. It runs with the rest so the numbers are there before Home Assistant asks.
 func (d *Diag) Restore(c config.Config) {
 	d.Measure()
+	d.house.follow(c.Home.HouseWord, true)
 
 	d.interval.Set(float32(c.Diag.Interval))
 	slog.Info("restored", "what", d.interval.ObjectID, "using", c.Diag.Interval)
@@ -790,9 +827,12 @@ func (d *Diag) Sample() {
 	d.address()
 	d.wireless()
 	d.room()
+	d.flash.sample(time.Now())
+	d.fs.sample()
+	d.house.follow(config.Get().Home.HouseWord, false)
 }
 
-// room is what the level the ring can react to is reading, and the floor it is measured against.
+// room is what the level the ring can react to is reading, and the room's floor under it.
 func (d *Diag) room() {
 	source := mic.Get()
 	d.roomLevel.Set(float32(source.Peak()))
@@ -903,8 +943,8 @@ func set(s *esphome.Sensor, r metrics.Reading) {
 	}
 }
 
-// inUse is what the slots are set to, the hang-up word and the command words, which is what a purge has
-// to leave alone.
+// inUse is what the slots are set to, the stop word, the hang-up word and the command words, which is
+// what a purge has to leave alone.
 func inUse() []string {
 	saved := config.Get().Wake
 
@@ -913,6 +953,9 @@ func inUse() []string {
 		if id := saved.Slot(slot).ID; id != "" {
 			ids = append(ids, id)
 		}
+	}
+	if id := saved.Stop.ModelID(); id != "" {
+		ids = append(ids, id)
 	}
 	if id := saved.Hangup.ModelID(); id != "" {
 		ids = append(ids, id)

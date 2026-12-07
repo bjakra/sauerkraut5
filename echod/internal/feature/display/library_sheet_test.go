@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"hash/fnv"
 	"image"
@@ -16,6 +17,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -287,6 +289,9 @@ func TestTheLibraryPageLaysOutItsParts(t *testing.T) {
 	epHeld := podSheet
 	epHeld.menu = libMenu{open: true, entry: episodes[0], kind: "podcast_episode", item: 0, choices: libMenuFor(episodes[0], "podcast_episode", false, 0)}
 
+	playingSheet := libSheetWith(libArtists, libEntries("artist", 40), "media_player.ma_kitchen")
+	playingSheet.playing = true
+
 	for _, size := range []image.Point{{showWide, showHigh}, {show8Wide, show8High}} {
 		for _, c := range []struct {
 			name  string
@@ -294,6 +299,7 @@ func TestTheLibraryPageLaysOutItsParts(t *testing.T) {
 			want  map[int]int // at least as many of each part
 		}{
 			{"artists", libSheetWith(libArtists, libEntries("artist", 40), "media_player.ma_kitchen"), map[int]int{libPartTab: libTabs, libPartDone: 1, libPartItem: 4, libPartContent: 1}},
+			{"artists-playing", playingSheet, map[int]int{libPartTab: libTabs, libPartDone: 1, libPartNowPlaying: 1}},
 			{"albums", libSheetWith(libAlbums, libEntries("album", 40), "media_player.ma_kitchen"), map[int]int{libPartTab: libTabs, libPartItem: 4}},
 			{"playlists", libSheetWith(libPlaylists, libEntries("playlist", 9), "media_player.ma_kitchen"), map[int]int{libPartItem: 4}},
 			{"tracks", libSheetWith(libTracks, tracks, "media_player.ma_kitchen"), map[int]int{libPartItem: 4}},
@@ -329,6 +335,9 @@ func TestTheLibraryPageLaysOutItsParts(t *testing.T) {
 				if count[kind] < n {
 					t.Errorf("%s: %d of part %d, want %d or more (%v)", name, count[kind], kind, n, count)
 				}
+			}
+			if c.name != "artists-playing" && count[libPartNowPlaying] != 0 {
+				t.Errorf("%s: a button for Now Playing with nothing playing", name)
 			}
 			if c.name == "artist-no-player" && (count[libPartPlay] != 0 || count[libPartShuffle] != 0) {
 				t.Errorf("%s: Play or Shuffle can be tapped with nothing to play on", name)
@@ -412,7 +421,7 @@ func TestTheLibrarysTaps(t *testing.T) {
 	tap(libFind(t, zones, libPartShuffle, -1))
 	waitUntil(t, "Shuffle's two calls", func() bool { return len(asked()) == 4 })
 	tap(libFind(t, zones, libPartItem, 2))
-	waitUntil(t, "the track's call", func() bool { return len(asked()) == 5 })
+	waitUntil(t, "the track's calls", func() bool { return len(asked()) == 6 })
 	if !d.libraryViewNow().sheet.isLit(2) {
 		t.Error("the track tapped is not lit")
 	}
@@ -421,7 +430,9 @@ func TestTheLibrarysTaps(t *testing.T) {
 		{Entity: "media_player.ma_kitchen", Service: "music_assistant.play_media", Data: map[string]any{"media_id": album, "media_type": "album", "enqueue": "replace"}},
 		{Entity: "media_player.ma_kitchen", Service: "media_player.shuffle_set", Data: map[string]any{"shuffle": true}},
 		{Entity: "media_player.ma_kitchen", Service: "music_assistant.play_media", Data: map[string]any{"media_id": album, "media_type": "album", "enqueue": "replace"}},
-		{Entity: "media_player.ma_kitchen", Service: "music_assistant.play_media", Data: map[string]any{"media_id": "library://track/2", "media_type": "track", "enqueue": "replace"}},
+		// A track plays on through the rest of its list, in order.
+		{Entity: "media_player.ma_kitchen", Service: "media_player.shuffle_set", Data: map[string]any{"shuffle": false}},
+		{Entity: "media_player.ma_kitchen", Service: "music_assistant.play_media", Data: map[string]any{"media_id": []string{"library://track/2", "library://track/3", "library://track/4"}, "media_type": "track", "enqueue": "replace"}},
 	}
 	if got := fmt.Sprint(asked()); got != fmt.Sprint(want) {
 		t.Errorf("asked\n%s\nwant\n%s", got, fmt.Sprint(want))
@@ -440,6 +451,55 @@ func TestTheLibrarysTaps(t *testing.T) {
 	tap(libFind(t, zones, libPartDone, -1))
 	if d.libraryViewNow() != nil {
 		t.Error("Done left the library up")
+	}
+}
+
+func TestATrackTapInSearchPlaysOnlyTheHit(t *testing.T) {
+	noLibrary(t)
+	asked := recordTaps(t)
+	r := newRenderer(image.NewRGBA(image.Rect(0, 0, showWide, showHigh)))
+	d := &Display{r: r, poke: make(chan struct{}, 1)}
+	const target = "media_player.ma_kitchen"
+	tracks := libEntries("track", 3)
+	sheet := libSheetWith(libSearch, nil, target)
+	search := &sheet.roots[libSearch]
+	search.query = "harbor"
+	search.sections = []libSection{{word: libTracks, show: libShowTracks, kind: "track", entries: tracks}}
+	setLibUp(d, &sheet)
+
+	zones, _ := libDraw(r, sheet)
+	d.libraryTap(libMiddle(libFind(t, zones, libPartItem, 1)))
+	waitUntil(t, "the search hit to play", func() bool { return len(asked()) > 0 })
+	want := []dashboard.Action{{Entity: target, Service: "music_assistant.play_media",
+		Data: map[string]any{"media_id": tracks[1].URI, "media_type": "track", "enqueue": libEnqueueReplace}}}
+	if got := asked(); !reflect.DeepEqual(got, want) {
+		t.Errorf("asked %v, want %v", got, want)
+	}
+}
+
+// With something playing, the library's bar has a button back to Now Playing: it puts the library and the
+// dashboard away and brings the page back, even one put away for the track.
+func TestTheLibraryGoesBackToNowPlaying(t *testing.T) {
+	noLibrary(t)
+	r := newRenderer(image.NewRGBA(image.Rect(0, 0, showWide, showHigh)))
+	d := &Display{r: r, poke: make(chan struct{}, 1)}
+	d.dash, d.away, d.awayTrack = true, true, "Take It Easy"
+	d.musicPendingStart(false) // something is playing, as nowPlaying sees it
+	sheet := libSheetWith(libArtists, libEntries("artist", 8), "media_player.ma_kitchen")
+	setLibUp(d, &sheet)
+	if v := d.libraryViewNow(); v == nil || !v.sheet.playing {
+		t.Fatalf("the library does not know music is playing: %+v", v)
+	}
+	zones, _ := libDraw(r, d.libraryViewNow().sheet)
+	d.libraryTap(libMiddle(libFind(t, zones, libPartNowPlaying, -1)))
+	if d.libraryViewNow() != nil {
+		t.Error("the library is still up")
+	}
+	d.mu.Lock()
+	dash, away := d.dash, d.away
+	d.mu.Unlock()
+	if dash || away {
+		t.Errorf("dashboard up %v, Now Playing put away %v", dash, away)
 	}
 }
 
@@ -483,6 +543,10 @@ func TestTheLibraryLeavesAfterAPlay(t *testing.T) {
 		if d.dash == c.own || d.away == c.own {
 			t.Errorf("%s: dashboard up %v, Now Playing put away %v", c.name, d.dash, d.away)
 		}
+		// The page is held up for the stream when it plays here, so the clock does not show first.
+		if pending, fresh := d.musicPending(); pending != c.own || fresh != c.own {
+			t.Errorf("%s: page held for the stream %v (fresh %v), want %v", c.name, pending, fresh, c.own)
+		}
 		if got := strings.Join(sheetFor, ","); got != c.wantSheet {
 			t.Errorf("%s: media sheet opened for %q, want %q", c.name, got, c.wantSheet)
 		}
@@ -490,13 +554,15 @@ func TestTheLibraryLeavesAfterAPlay(t *testing.T) {
 }
 
 // With Music Assistant set up and a queue to name, the shuffle is set through Music Assistant's own
-// player_queues/shuffle before the play goes to Home Assistant, and Home Assistant's shuffle_set is not
-// asked; a server that refuses it leaves Home Assistant's to try.
+// player_queues/shuffle and the play goes to it too, saying shuffled or not, since Music Assistant
+// switches the shuffle off again for an album otherwise (#762); Home Assistant's shuffle_set is not
+// asked. A server that refuses the play leaves it to Home Assistant, and one that refuses the shuffle
+// leaves both to Home Assistant.
 func TestTheLibraryShufflesThroughMusicAssistant(t *testing.T) {
 	noLibrary(t)
 	var mu sync.Mutex
 	var events []string
-	refuse := false
+	refuse := map[string]bool{}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var body struct {
 			Command string         `json:"command"`
@@ -504,8 +570,12 @@ func TestTheLibraryShufflesThroughMusicAssistant(t *testing.T) {
 		}
 		json.NewDecoder(r.Body).Decode(&body)
 		mu.Lock()
-		events = append(events, fmt.Sprintf("ma %s %v %v", body.Command, body.Args["queue_id"], body.Args["shuffle_enabled"]))
-		no := refuse
+		if body.Command == "player_queues/play_media" {
+			events = append(events, fmt.Sprintf("ma %s %v %v %v %v", body.Command, body.Args["queue_id"], body.Args["media"], body.Args["option"], body.Args["shuffle"]))
+		} else {
+			events = append(events, fmt.Sprintf("ma %s %v %v", body.Command, body.Args["queue_id"], body.Args["shuffle_enabled"]))
+		}
+		no := refuse[body.Command]
 		mu.Unlock()
 		if no {
 			w.WriteHeader(http.StatusForbidden)
@@ -530,17 +600,104 @@ func TestTheLibraryShufflesThroughMusicAssistant(t *testing.T) {
 	album := libEntries("album", 1)[0]
 	d.libPlay("media_player.ma_kitchen", album, "album", true, libEnqueueReplace)
 	waitUntil(t, "a play", func() bool { return strings.Contains(got(), "play_media") })
-	if want := "ma player_queues/shuffle up0a1b2c3d true; ha music_assistant.play_media"; got() != want {
+	want := fmt.Sprintf("ma player_queues/shuffle up0a1b2c3d true; ma player_queues/play_media up0a1b2c3d %s replace true", album.URI)
+	if got() != want {
 		t.Errorf("asked %q, want %q", got(), want)
 	}
 
 	mu.Lock()
-	events, refuse = nil, true
+	events, refuse = nil, map[string]bool{"player_queues/play_media": true}
+	mu.Unlock()
+	d.libPlay("media_player.ma_kitchen", album, "album", true, libEnqueueReplace)
+	waitUntil(t, "a play", func() bool { return strings.Contains(got(), "ha music_assistant.play_media") })
+	want = fmt.Sprintf("ma player_queues/shuffle up0a1b2c3d true; ma player_queues/play_media up0a1b2c3d %s replace true; ha music_assistant.play_media", album.URI)
+	if got() != want {
+		t.Errorf("play refused, asked %q, want %q", got(), want)
+	}
+
+	mu.Lock()
+	events, refuse = nil, map[string]bool{"player_queues/shuffle": true, "player_queues/play_media": true}
 	mu.Unlock()
 	d.libPlay("media_player.ma_kitchen", album, "album", false, libEnqueueReplace)
 	waitUntil(t, "a play", func() bool { return strings.Contains(got(), "play_media") })
 	if want := "ma player_queues/shuffle up0a1b2c3d false; ha media_player.shuffle_set; ha music_assistant.play_media"; got() != want {
 		t.Errorf("refused, asked %q, want %q", got(), want)
+	}
+}
+
+// A play through Music Assistant that times out may have been taken, only slow to be answered: Home
+// Assistant's play is not asked for on top of it, which would play the album again, in order. A play
+// Music Assistant refuses still goes to Home Assistant (above).
+func TestALibraryPlayThatTimesOutIsNotPlayedAgain(t *testing.T) {
+	noLibrary(t)
+	var mu sync.Mutex
+	var events []string
+	release := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Command string `json:"command"`
+		}
+		json.NewDecoder(r.Body).Decode(&body)
+		mu.Lock()
+		events = append(events, "ma "+body.Command)
+		mu.Unlock()
+		if body.Command == "player_queues/play_media" {
+			<-release
+		}
+		w.Write([]byte(`null`))
+	}))
+	defer srv.Close()
+	defer close(release)
+	libClient = func() (musicassistant.Client, bool) { return musicassistant.Client{URL: srv.URL, Token: "tok"}, true }
+	libQueueOf = func(string) string { return "up0a1b2c3d" }
+	prev, prevAfter, prevWait := sheetTap, libAfter, libQueueWait
+	sheetTap = func(a dashboard.Action) {
+		mu.Lock()
+		events = append(events, "ha "+a.Service)
+		mu.Unlock()
+	}
+	libAfter = func(_ time.Duration, f func()) *time.Timer { f(); return nil }
+	libQueueWait = 50 * time.Millisecond
+	t.Cleanup(func() { sheetTap, libAfter, libQueueWait = prev, prevAfter, prevWait })
+	got := func() string { mu.Lock(); defer mu.Unlock(); return strings.Join(events, "; ") }
+
+	if !libQueuePlay("media_player.ma_kitchen", []string{"library://album/1"}, true) {
+		t.Fatal("a play that timed out after it was sent is left for Home Assistant to play again")
+	}
+	d := &Display{poke: make(chan struct{}, 1)}
+	album := libEntries("album", 1)[0]
+	d.libPlay("media_player.ma_kitchen", album, "album", true, libEnqueueReplace)
+	waitUntil(t, "a play", func() bool { return strings.Count(got(), "play_media") >= 2 })
+	time.Sleep(4 * libQueueWait)
+	if strings.Contains(got(), "ha music_assistant.play_media") {
+		t.Errorf("asked %q: Home Assistant played it again after the timeout", got())
+	}
+}
+
+// A Music Assistant that cannot be reached at all, its connection timing out before the play is sent,
+// played nothing: Home Assistant's play is the one that goes.
+func TestALibraryPlayThatNeverWentFallsBack(t *testing.T) {
+	noLibrary(t)
+	// TEST-NET-1: never answers, so the connection is still being made when the wait runs out (or is
+	// refused at once where the network says so): either way the play never went.
+	libClient = func() (musicassistant.Client, bool) {
+		return musicassistant.Client{URL: "http://192.0.2.1:8095", Token: "tok"}, true
+	}
+	libQueueOf = func(string) string { return "up0a1b2c3d" }
+	prevWait := libQueueWait
+	libQueueWait = 100 * time.Millisecond
+	t.Cleanup(func() { libQueueWait = prevWait })
+	if libQueuePlay("media_player.ma_kitchen", []string{"library://album/1"}, true) {
+		t.Fatal("a play that never reached Music Assistant was taken as played")
+	}
+	// The rule itself: a timeout counts only once the play went.
+	for _, err := range []error{context.DeadlineExceeded, fmt.Errorf("music assistant did not answer: %w", context.DeadlineExceeded)} {
+		if libTakenAsPlayed(err, false) || !libTakenAsPlayed(err, true) {
+			t.Errorf("%v: taken unsent %v, sent %v", err, libTakenAsPlayed(err, false), libTakenAsPlayed(err, true))
+		}
+	}
+	if libTakenAsPlayed(errors.New("music assistant answered 403 Forbidden"), true) {
+		t.Error("a refusal was taken as played")
 	}
 }
 
@@ -1178,5 +1335,59 @@ func TestLibDuration(t *testing.T) {
 		if got := libDuration(in); got != want {
 			t.Errorf("%d seconds: %q, want %q", in, got, want)
 		}
+	}
+}
+
+// A track tapped in a list of tracks queues the tracks after it, up to libPlayListMax in all; other
+// lists, and anything but replacing the queue, play or queue the one item alone.
+func TestATrackTapQueuesTheRestOfItsList(t *testing.T) {
+	tracks := libEntries("track", 150)
+	list := libSection{word: -1, show: libShowTracks, kind: "track", entries: tracks}
+	if got := libTracksAfter(list, 149); len(got) != 0 {
+		t.Errorf("the last track has %d after it", len(got))
+	}
+	if got := libTracksAfter(list, 2); len(got) != libPlayListMax-1 || got[0].URI != tracks[3].URI || got[len(got)-1].URI != tracks[libPlayListMax+1].URI {
+		t.Errorf("tracks after the third: %d, want %d from %s", len(got), libPlayListMax-1, tracks[3].URI)
+	}
+	list.entries = []musicassistant.Entry{tracks[0], {Name: "no URI"}, {URI: "library://album/1", MediaType: "album"}, tracks[1]}
+	if got := libTracksAfter(list, 0); len(got) != 1 || got[0].URI != tracks[1].URI {
+		t.Errorf("tracks after the first, skipping the ones that are not playable tracks: %+v", got)
+	}
+	for _, s := range []libSection{
+		{show: libShowGrid, kind: "track", entries: tracks},
+		{show: libShowTracks, kind: "", entries: tracks}, // mixed results, as in Recent or Browse
+		{show: libShowTracks, kind: "chapter", entries: tracks},
+	} {
+		if got := libTracksAfter(s, 0); got != nil {
+			t.Errorf("show %d kind %q queued %d tracks after the first", s.show, s.kind, len(got))
+		}
+	}
+
+	// A list page plays on; a search hit and a favorite song play alone (#694).
+	for what, want := range map[int]int{libAlbum: 2, libPlaylist: 2, libSearch: 0, libFavorites: 0} {
+		p := &libPage{what: what, sections: []libSection{{word: -1, show: libShowTracks, kind: "track", entries: tracks[:3]}}}
+		if got := libTapPlaysOn(p, 0, 0); len(got) != want {
+			t.Errorf("page %d: a tap on the first track queued %d after it, want %d", what, len(got), want)
+		}
+	}
+
+	var mu sync.Mutex
+	var plays []map[string]any
+	noLibrary(t)
+	prev := sheetTap
+	sheetTap = func(a dashboard.Action) {
+		mu.Lock()
+		defer mu.Unlock()
+		if a.Service == "music_assistant.play_media" {
+			plays = append(plays, a.Data)
+		}
+	}
+	t.Cleanup(func() { sheetTap = prev })
+	d := &Display{poke: make(chan struct{}, 1)}
+	d.libPlay("media_player.ma_kitchen", tracks[0], "track", false, libEnqueueNext, tracks[1])
+	mu.Lock()
+	defer mu.Unlock()
+	if len(plays) != 1 || plays[0]["media_id"] != tracks[0].URI {
+		t.Errorf("Play next with a list asked %v, want the track alone", plays)
 	}
 }

@@ -17,6 +17,7 @@ import (
 	"github.com/HuskerMinion/techo5/echod/internal/hardware/camera"
 	"github.com/HuskerMinion/techo5/echod/internal/lib/hass"
 	"github.com/HuskerMinion/techo5/echod/internal/lib/picscale"
+	"github.com/HuskerMinion/techo5/echod/internal/lib/redact"
 	"github.com/HuskerMinion/techo5/echod/internal/lib/triggers"
 )
 
@@ -51,7 +52,9 @@ type CameraView struct {
 	Name   string
 	Until  time.Time
 	Frame  *image.RGBA // the latest frame, scaled to fit; nil until the first arrives
-	Error  string      // why there is no frame, when there is none
+	// Error is why the last frame asked for did not come. With no Frame it is why there is none; with
+	// one, the picture is the last that came and no longer live, until the next clears it.
+	Error string
 	// Caption is a notification's words over the view (feature/notify); nil for a plain camera.
 	Caption *Caption
 	// Grid is the cameras of the camera grid, while the grid is up (Entity is GridEntity); nil otherwise.
@@ -247,18 +250,19 @@ func (f *Feature) Camera() (CameraView, bool) {
 
 // ShowCamera puts a camera up for d, with its sound if the device's own setting asks for it.
 func (f *Feature) ShowCamera(entity string, d time.Duration) {
-	f.showCamera(entity, d, CameraSound())
+	f.showCamera(entity, d, audioFrom(CameraSound()))
 }
 
 // showCamera is ShowCamera with the sound decided by the caller, which is what the action does: an
-// automation for a doorbell wants that one camera heard whether or not the device's setting says so.
-func (f *Feature) showCamera(entity string, d time.Duration, sound bool) {
+// automation for a doorbell wants that one camera heard whether or not the device's setting says so,
+// or asked for silenced, with Unmute on the view.
+func (f *Feature) showCamera(entity string, d time.Duration, sound cameraAudio) {
 	f.showCameraCaptioned(entity, d, sound, nil)
 }
 
 // showCameraCaptioned puts a camera up with a notification's words over it, or none (nil): a camera
 // asked for any other way is a plain camera, so a caption never outlasts its notification.
-func (f *Feature) showCameraCaptioned(entity string, d time.Duration, sound bool, c *Caption) {
+func (f *Feature) showCameraCaptioned(entity string, d time.Duration, sound cameraAudio, c *Caption) {
 	if entity == GridEntity {
 		return // the grid's name, not a camera's: the grid goes up with ShowGrid
 	}
@@ -302,7 +306,8 @@ func (f *Feature) showCameraCaptioned(entity string, d time.Duration, sound bool
 	var ctx context.Context
 	if fresh {
 		f.cam.Frame = nil
-		f.camMuted = false // a fresh view starts audible if its sound was asked for
+		// A fresh view starts audible if its sound was asked for, and silenced if it was asked for muted.
+		f.camMuted = sound == audioMuted
 		// A view of its own, ending what fetched for the one before: a camera closed while its stream
 		// was starting and opened again must not end up with two decoders.
 		ctx = f.newCameraFetch()
@@ -310,14 +315,14 @@ func (f *Feature) showCameraCaptioned(entity string, d time.Duration, sound bool
 	gen := f.cam.gen
 	f.mu.Unlock()
 	live := CameraLive() // read here, not by the fetch: a test swaps the config once this returns
-	slog.Info("camera up", "entity", entity, "for", d, "sound", fresh && sound)
+	slog.Info("camera up", "entity", entity, "for", d, "sound", fresh && sound != audioOff, "muted", fresh && sound == audioMuted)
 	if fresh {
 		if entity == LocalCamera {
 			f.spawn(func() { f.localFrames() })
 		} else {
 			f.spawn(func() { f.fetchFrames(ctx, entity, gen, live) })
 		}
-		if sound && !isReolink(entity) && !isGo2RTC(entity) {
+		if sound != audioOff && !isReolink(entity) && !isGo2RTC(entity) {
 			// The sound is asked of Home Assistant and taken off the speaker when this view ends; a
 			// view already up keeps the sound it was started with (camera_sound.go).
 			f.spawn(func() { f.startCameraSound(entity, thisDevice()) })
@@ -537,7 +542,7 @@ func (f *Feature) showFrame(entity string, gen uint64, frame *image.RGBA, err er
 	f.mu.Lock()
 	if f.viewIsUp(entity) && f.cam.gen == gen {
 		if err != nil {
-			f.cam.Error = err.Error()
+			f.cam.Error = cameraTrouble(entity, f.cam.Error, err)
 		} else {
 			// The time on screen counts from the first picture, not from the request: some
 			// cameras take a while to start a stream, and a view that closes as it opens
@@ -554,6 +559,17 @@ func (f *Feature) showFrame(entity string, gen uint64, frame *image.RGBA, err er
 	f.Changed.Emit(struct{}{})
 }
 
+// cameraTrouble is why entity has no picture, as the view keeps it: the error with its addresses'
+// logins, queries and fragments taken off, where a camera's password or a token is. It is logged when
+// it is new (was is the one kept before); the screen says only that there is no picture.
+func cameraTrouble(entity, was string, err error) string {
+	why := redact.URLSecrets(err.Error())
+	if why != was {
+		slog.Warn("camera: no picture", "entity", entity, "err", why)
+	}
+	return why
+}
+
 // localFrames shows the device's own camera while the view is up: every frame the sensor
 // produces, scaled to the panel.
 func (f *Feature) localFrames() {
@@ -561,7 +577,7 @@ func (f *Feature) localFrames() {
 	if err != nil {
 		f.mu.Lock()
 		if f.viewIsUp(LocalCamera) {
-			f.cam.Error = err.Error()
+			f.cam.Error = cameraTrouble(LocalCamera, f.cam.Error, err)
 		}
 		f.mu.Unlock()
 		f.Changed.Emit(struct{}{})
@@ -750,7 +766,7 @@ func (f *Feature) cameraActions() []*esphome.Action {
 			Name: "home_show_camera_sound",
 			Args: []esphome.Arg{{Name: "entity", Type: esphome.ArgString}, {Name: "seconds", Type: esphome.ArgInt}, {Name: "sound", Type: esphome.ArgString}},
 			Run: func(c esphome.Call) (any, error) {
-				f.showCamera(strings.TrimSpace(c.String("entity")), cameraSeconds(c), ParseOnOff(c.String("sound"), CameraSound()))
+				f.showCamera(strings.TrimSpace(c.String("entity")), cameraSeconds(c), parseCameraSound(c.String("sound"), CameraSound()))
 				return nil, nil
 			},
 		},

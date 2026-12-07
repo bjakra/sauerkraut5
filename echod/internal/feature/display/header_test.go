@@ -4,6 +4,7 @@ package display
 
 import (
 	"image"
+	"image/color"
 	"testing"
 	"time"
 
@@ -119,15 +120,16 @@ func TestTheHeaderIsDrawnOverAFullScreenPage(t *testing.T) {
 	r := newRenderer(img)
 	r.draw(sunrise)
 
-	// The words are drawn in amber on a pill of background, so both have to be there: if the sunrise
-	// were still on top, neither would be.
+	// The microphone off is black words on a red pill, so both have to be there: if the sunrise were
+	// still on top, neither would be.
 	var bg, ink int
 	for y := range r.s(headerH) {
 		for x := range showWide {
-			switch img.RGBAAt(x, y) {
-			case walnut:
+			// The pill is lit from the top (roundButton), so its red is a shade of muteRed.
+			switch c := img.RGBAAt(x, y); {
+			case c.R > 0xc0 && c.G < 0x70 && c.B < 0x60:
 				bg++
-			case amber:
+			case c == color.RGBA{0, 0, 0, 0xff}:
 				ink++
 			}
 		}

@@ -59,10 +59,47 @@ const (
 	noAddressWait = 45 * time.Second
 
 	// noHomeAssistantWait is how long a device with no Home Assistant access waits on the splash for
-	// Home Assistant to add it before showing the clock: a device already in a Home Assistant is
-	// usually listening well inside it.
-	noHomeAssistantWait = 60 * time.Second
+	// Home Assistant to add it before showing the clock. Short, since a device used without Home
+	// Assistant waits it on every start (#896); one already in a Home Assistant is often listening
+	// inside it, and if not, the clock shows first and Home Assistant joins it a moment later.
+	noHomeAssistantWait = 15 * time.Second
+
+	// unreachableWait is how long a device with Home Assistant access waits on the splash for a Home
+	// Assistant that does not come (#695): one that moved to a new address, or is down. Well past a
+	// Home Assistant restarting, which a device already in it rides out; then the clock, the alarms
+	// and the settings, the way to the setup page among them, which the splash had kept from reach.
+	unreachableWait = 3 * time.Minute
 )
+
+// splashGivesWay is whether the splash ends now, elapsed since the start, and why, for the log: Home
+// Assistant listening (after splashMin), or, while it is not, something ringing, the Wi-Fi page, a
+// browser asking to be let into the setup page, Home Assistant having refused the device's access, no
+// Home Assistant access after noHomeAssistantWait, or access to one that has not come after
+// unreachableWait.
+//
+// The setup page and a refused token are the way out of a splash that will not end on its own (#706):
+// the setup page is where new access is given, and a browser asking to be let in waits for a tap on
+// Allow, which the splash covered; and a Home Assistant that refuses the token it has will not come
+// however long the splash waits for it.
+func splashGivesWay(elapsed time.Duration, here, ringing, wifi, access, refused, asking bool) (bool, string) {
+	switch {
+	case here && elapsed >= splashMin:
+		return true, "done"
+	case ringing:
+		return true, "something is ringing"
+	case wifi:
+		return true, "Wi-Fi setup"
+	case asking:
+		return true, "a browser is asking to be let in"
+	case refused:
+		return true, "Home Assistant refused this device's access"
+	case !access && elapsed >= noHomeAssistantWait:
+		return true, "no Home Assistant access"
+	case access && elapsed >= unreachableWait:
+		return true, "Home Assistant has not come"
+	}
+	return false, ""
+}
 
 // splashInProportion is whether the mark is drawn in proportion to the panel (splashScale): on the
 // Skylight. A variable, which a board of this build sets.
@@ -141,10 +178,9 @@ func (r *renderer) drawSplash(s *splash, elapsed time.Duration) {
 // of seconds, and telling that owner to go and do something they did not need to do would be worse
 // than saying nothing.
 func (r *renderer) splashWaiting(s *splash) {
-	const (
-		what  = "Waiting for Home Assistant"
-		where = "Settings > Devices & services > ESPHome"
-	)
+	// The path is Home Assistant's own menu, which follows Home Assistant's language, not the screen's.
+	const where = "Settings > Devices & services > ESPHome"
+	what := tr("ui_waiting_for_home_assistant")
 	// Below the mark, which reaches within about seventy pixels of the bottom on this panel: the two
 	// lines go in what is left rather than over the wordmark. If a panel ever leaves less room than
 	// they need, they sit on the bottom edge instead of climbing onto the mark.

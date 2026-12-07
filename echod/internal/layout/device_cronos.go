@@ -56,23 +56,25 @@ var AnimationScripts = []string{}
 var (
 	Board = showBoard(kernelCmdline(), gatingDir, deviceTreeCompatible())
 	Model = map[string]string{
-		boardCronos:   "Echo Show 5 2nd gen (cronos)",
-		boardCheckers: "Echo Show 5 1st gen (checkers)",
-		boardCrown:    "Echo Show 8 1st gen (crown)",
-		boardAthena:   "Echo Show 8 2nd gen (athena)",
-		boardSkylight: "Skylight Calendar 15 (150-CAL)",
+		boardCronos:     "Echo Show 5 2nd gen (cronos)",
+		boardCheckers:   "Echo Show 5 1st gen (checkers)",
+		boardCrown:      "Echo Show 8 1st gen (crown)",
+		boardAthena:     "Echo Show 8 2nd gen (athena)",
+		boardSkylight:   "Skylight Calendar 15 (150-CAL)",
+		boardThinkSmart: "Lenovo ThinkSmart View (CD-18781Y)",
 	}[Board]
 
 	// DefaultName is the fallback display name when a device has none recorded.
-	DefaultName = map[bool]string{false: "Echo Show", true: "Skylight Calendar"}[Board == boardSkylight]
+	DefaultName = defaultName(Board)
 )
 
 const (
-	boardCronos   = "cronos"
-	boardCheckers = "checkers"
-	boardCrown    = "crown"
-	boardAthena   = "athena"
-	boardSkylight = "skylight"
+	boardCronos     = "cronos"
+	boardCheckers   = "checkers"
+	boardCrown      = "crown"
+	boardAthena     = "athena"
+	boardSkylight   = "skylight"
+	boardThinkSmart = "thinksmart"
 
 	// gatingDir is Amazon's own mute driver, amazon-gating, which the 1st gen Show 5 and the Show 8
 	// both carry; the 2nd gen Show 5 has gpio-privacy instead.
@@ -98,6 +100,15 @@ func Crown() bool { return Board == boardCrown }
 // Athena is whether this is the 2nd gen Echo Show 8.
 func Athena() bool { return Board == boardAthena }
 
+// The Skylight hangs on a wall and is read from across a hall: at the layout's own size only its clock
+// could be, the calendar's words coming out about 5 mm tall. Its words start a step larger, and a step
+// larger again is offered; the size chosen on the device or in Home Assistant still decides.
+func init() {
+	if Board == boardSkylight {
+		defaultTextSize, mostTextSize = 125, 150
+	}
+}
+
 // Skylight is whether this is the Skylight Calendar 15 (150-CAL): a 1920 by 1080 landscape screen,
 // no microphone, a speaker on the RK809's headphone outputs.
 func Skylight() bool { return Board == boardSkylight }
@@ -115,6 +126,10 @@ var soundCard string
 // without microphones.
 func HasMicrophone() bool { return !Skylight() }
 
+// Show5 is whether this is an Echo Show 5, either generation: the 960 by 480 panel. With Show8, the
+// screens on a bedside table, which the night clock's next alarm is for (feature/display, night_alarm.go).
+func Show5() bool { return Board == boardCronos || Board == boardCheckers }
+
 // Show8 is whether the screen is the Show 8's: an 800 by 1280 portrait panel in a 1280 by 800
 // landscape device, with a FocalTech touch controller behind it. Both generations have it.
 func Show8() bool { return Crown() || Athena() }
@@ -130,8 +145,8 @@ func Show8() bool { return Crown() || Athena() }
 // 1st gen Show 5. That is the safer way to be wrong about a Show 8, which shares its mute driver
 // and its speaker codec and differs mainly in the panel and the microphone count.
 //
-// The 2nd gen Show 8 and the Skylight come first, from their device trees: neither kernel names a
-// panel on its command line.
+// The 2nd gen Show 8, the Skylight and the ThinkSmart View come first, from their device trees: none
+// of their kernels names a panel on its command line.
 func showBoard(cmdline, gating string, compatible []string) string {
 	for _, c := range compatible {
 		if c == athenaCompatible || strings.HasPrefix(c, athenaCompatible+"-") {
@@ -139,6 +154,9 @@ func showBoard(cmdline, gating string, compatible []string) string {
 		}
 		if c == skylightCompatible {
 			return boardSkylight
+		}
+		if c == thinkSmartCompatible {
+			return boardThinkSmart
 		}
 	}
 	for _, f := range strings.Fields(cmdline) {

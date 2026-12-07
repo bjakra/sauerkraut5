@@ -61,6 +61,9 @@ type Source struct {
 	aspSelected      config.ASPMode
 	aspActive        config.ASPMode
 	aspLaunchWanted  bool
+	aspRetries       int
+	aspRetryAfter    time.Time
+	aspNow           func() time.Time
 	aspStopped       bool
 	aspJobs          sync.WaitGroup
 	aspOpen          func(context.Context, asp.Descriptor) (aspProcess, error)
@@ -96,7 +99,9 @@ type Source struct {
 	leveling    atomic.Bool
 
 	// The same shape for the noise estimator, which also has state to throw away when it is turned off.
-	denoiser     *denoise.Stream
+	denoiser *denoise.Stream
+	// denoised is the denoiser's last frame before it was rounded, for the leveler (#662).
+	denoised     []float32
 	wasDenoising bool
 	denoising    atomic.Bool
 
@@ -107,9 +112,16 @@ type Source struct {
 
 	// Which way the loudest sound is, as a beam, or -1 until something asks. finder belongs to the
 	// reader; wantFacing is how anything else asks it to look.
-	finder     *Beamformer
-	facing     atomic.Int32
-	wantFacing atomic.Bool
+	finder *Beamformer
+	// arrayFinder replaces finder where the array's geometry was measured (steered.go); facing then
+	// holds tenths of a degree clockwise from segment 0 rather than a beam.
+	arrayFinder *finder
+	facing      atomic.Int32
+	wantFacing  atomic.Bool
+	// askedAt is when Facing was last asked, in Unix nanoseconds, and keep who keeps the measured
+	// array's finder running regardless (KeepFacing).
+	askedAt atomic.Int64
+	keep    facingDemand
 }
 
 // SetMixing chooses how the microphones are combined. It takes effect on the next frame, and reports
@@ -267,6 +279,7 @@ func (s *Source) open() error {
 	s.mu.Unlock()
 
 	afterOpen()
+	s.startRawDump()
 	return nil
 }
 
@@ -388,7 +401,7 @@ func (s *Source) Run(ctx context.Context) error {
 		// Startup itself is asynchronous: stock frames continue while READY waits.
 		s.mu.Lock()
 		wantNative := !s.aspStopped && s.aspSelected == config.ASPExternal &&
-			(s.aspLaunchWanted || s.aspCurrent != nil)
+			(s.aspCurrent != nil || (s.aspLaunchWanted && !s.aspClock().Before(s.aspRetryAfter)))
 		s.mu.Unlock()
 		var external *aspResponse
 		var visit func(NativeBlock)
@@ -474,7 +487,7 @@ func (s *Source) broadcastSelected(raw []byte, cut bool, external *aspResponse) 
 	// The recent history is kept whether or not anyone is listening: a wake word is only recognized
 	// once it has been said, so by the time a turn starts, the words after it are already past.
 	mics := Decode(raw)
-	frame := s.mixer.Mix(mics)
+	frame := mixFrame(s.mixer, raw, mics)
 
 	// While something is playing, an echo canceled fixed path replaces the mix (cancelInput): the filter
 	// learns a single acoustic path, and the beamformer would steer at the loudest thing in the room,
@@ -505,12 +518,17 @@ func (s *Source) broadcastSelected(raw []byte, cut bool, external *aspResponse) 
 	// Before the noise reduction, which would lower the floor it is measured against.
 	s.standout.add(frame, s.leveler.leastNow())
 
-	s.findFacing(mics)
+	s.findFacing(raw, mics)
 
 	// After the echo canceller, so the estimator is not asked to learn the speaker as part of the
 	// room, and before leveling, so the gain is not put back on a floor that has just been removed.
+	var exact []float32
 	if quiet := s.denoising.Load(); quiet {
-		s.denoiser.Apply(frame)
+		if cap(s.denoised) < len(frame) {
+			s.denoised = make([]float32, len(frame))
+		}
+		exact = s.denoised[:len(frame)]
+		s.denoiser.ApplyKeeping(frame, exact)
 		s.wasDenoising = true
 	} else if s.wasDenoising {
 		s.denoiser.Forget()
@@ -522,7 +540,7 @@ func (s *Source) broadcastSelected(raw []byte, cut bool, external *aspResponse) 
 	on := s.leveling.Load()
 	switch {
 	case on:
-		s.leveler.apply(frame)
+		s.leveler.applyFrom(frame, exact)
 	default:
 		// Measured even with the gain switched off, because how loud the room is has watchers of its
 		// own: the ring can be set to react to it, and that should not depend on a setting about what
@@ -571,6 +589,23 @@ func (s *Source) Dropped() uint64 {
 		return 0
 	}
 	return s.dropped.Load()
+}
+
+// DroppedBy is how many frames the listeners of that name have missed, while they listen: another
+// listener falling behind (a baby monitor on a slow link) is no hole in this one's frames.
+func (s *Source) DroppedBy(name string) uint64 {
+	if s == nil {
+		return 0
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var n uint64
+	for _, l := range s.listeners {
+		if l.name == name {
+			n += l.dropped
+		}
+	}
+	return n
 }
 
 // Close lets the device go. The Source stays usable and its listeners stay subscribed: Start can take

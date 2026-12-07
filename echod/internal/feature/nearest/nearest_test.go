@@ -6,13 +6,16 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/HuskerMinion/techo5/echod/internal/config"
 	"github.com/HuskerMinion/techo5/echod/internal/feature/announce"
+	"github.com/HuskerMinion/techo5/echod/internal/feature/web"
 )
 
 const word = "lantern"
@@ -27,9 +30,17 @@ type house struct {
 	later  []func()
 	opened []time.Time
 	faint  []time.Time
-	at0    int
-	sent   []claim
-	mine   *pending
+	// clarity is what each turn opened by wokeClear was told the wake was heard with, and chimedAt when
+	// its sound had played (zero: the turn plays it).
+	clarity  []float64
+	chimedAt []time.Time
+	// chimes is the wake sounds played as the word was heard (#727), by slot; noChime makes chime play
+	// none, as the voice feature does over a ring, a call slot or a muted microphone.
+	chimes  []int
+	noChime bool
+	at0     int
+	sent    []claim
+	mine    *pending
 }
 
 func newHouse(t *testing.T) *house {
@@ -53,13 +64,26 @@ func newHouse(t *testing.T) *house {
 	n.score = func() float64 { return 20 }
 	n.hears = func() bool { return true }
 	n.onCall = func() bool { return false }
+	n.interrupting = func() bool { return false }
 	n.peers = func() []announce.Peer { return []announce.Peer{{Name: "Kitchen", Address: "192.0.2.1", Port: 8181}} }
 	n.fanout = func(_ []announce.Peer, mine *pending) { h.sent = append(h.sent, mine.claim); h.mine = mine }
 	n.now = func() time.Time { return h.now }
 	n.after = func(_ time.Duration, f func()) { h.later = append(h.later, f) }
 	n.woke = func(_ int, at time.Time) { h.opened = append(h.opened, at) }
 	n.wokeNow = func(int) { h.at0++ }
-	n.faint = func(_ int, at time.Time) { h.faint = append(h.faint, at) }
+	n.wokeClear = func(_ int, at time.Time, clarity float64, chimed time.Time) {
+		h.opened = append(h.opened, at)
+		h.clarity = append(h.clarity, clarity)
+		h.chimedAt = append(h.chimedAt, chimed)
+	}
+	n.chime = func(slot int) time.Time {
+		if h.noChime {
+			return time.Time{}
+		}
+		h.chimes = append(h.chimes, slot)
+		return h.now
+	}
+	n.faint = func(_ int, at time.Time, _ float64) { h.faint = append(h.faint, at) }
 	h.n = n
 	return h
 }
@@ -224,11 +248,79 @@ func TestAnOldClaimDoesNotCount(t *testing.T) {
 }
 
 func TestATieGoesToTheNameThatSortsFirst(t *testing.T) {
-	if !better(claim{From: "Den", Score: 20}, claim{From: "Office", Score: 20}) {
+	if !better(claim{From: "Den", Score: 20}, claim{From: "Office", Score: 20}, false) {
 		t.Error("Den should win a tie with Office")
 	}
-	if better(claim{From: "Office", Score: 20}, claim{From: "Den", Score: 20}) {
+	if better(claim{From: "Office", Score: 20}, claim{From: "Den", Score: 20}, false) {
 		t.Error("Office should lose a tie with Den")
+	}
+}
+
+// Measured claims compare the score rounded to the dB, then the mean standout, then the exact score, then the name.
+func TestTheMeanBreaksANearTie(t *testing.T) {
+	f := func(v float64) *float64 { return &v }
+	order := []claim{
+		{From: "e", Score: 20, Mean: f(1)},   // ahead once rounded to the dB beats a higher mean
+		{From: "d", Score: 9.6, Mean: f(8)},  // rounded to the same dB, the mean decides
+		{From: "c", Score: 10.4, Mean: f(5)}, // then the exact score
+		{From: "a", Score: 10, Mean: f(5)},   // then the name
+		{From: "b", Score: 10, Mean: f(5)},
+	}
+	for i := range order {
+		for j := range order {
+			if got, want := better(order[i], order[j], true), i < j; got != want {
+				t.Fatalf("better(%s, %s) = %v, want %v", order[i].From, order[j].From, got, want)
+			}
+		}
+	}
+}
+
+// An older device compares score, then name. Whenever one claim in the contest lacks the mean, a
+// newer device must pick the same winner.
+func TestOldAndNewDecidersAgree(t *testing.T) {
+	f := func(v float64) *float64 { return &v }
+	old := func(a, b claim) bool {
+		if a.Score != b.Score {
+			return a.Score > b.Score
+		}
+		return a.From < b.From
+	}
+	winner := func(claims []claim, cmp func(a, b claim) bool) string {
+		best := claims[0]
+		for _, c := range claims[1:] {
+			if cmp(c, best) {
+				best = c
+			}
+		}
+		return best.From
+	}
+	contests := [][]claim{
+		{{From: "old", Score: 10.4}, {From: "new", Score: 9.6, Mean: f(80)}},
+		{{From: "old", Score: 10}, {From: "new", Score: 10, Mean: f(80)}},
+		{{From: "z-old", Score: 10}, {From: "a-new", Score: 10, Mean: f(1)}, {From: "b-new", Score: 10, Mean: f(90)}},
+	}
+	for _, claims := range contests {
+		measured := true
+		for _, c := range claims {
+			measured = measured && c.Mean != nil
+		}
+		if o, n := winner(claims, old), winner(claims, func(a, b claim) bool { return better(a, b, measured) }); o != n {
+			t.Fatalf("old decider picks %s, new picks %s, for %+v", o, n, claims)
+		}
+	}
+}
+
+func TestAnOlderClaimHasNoMeasurementsOnTheWire(t *testing.T) {
+	b, err := json.Marshal(claim{From: "A", Turn: "t", Score: 3})
+	if err != nil || strings.Contains(string(b), "mean") {
+		t.Fatalf("an unmeasured claim sends measurements: %s, %v", b, err)
+	}
+	n := &Nearest{mean: func() float64 { return 40 }}
+	if n.measured(false) != nil {
+		t.Fatal("a word that is not a wake word should not be measured")
+	}
+	if e := n.measured(true); e == nil || *e != 40 {
+		t.Fatal("a wake word should be measured")
 	}
 }
 
@@ -301,7 +393,7 @@ func TestAPanicDecidingStillAnswers(t *testing.T) {
 	h := newHouse(t)
 	h.n.Woke(0)
 	answered := 0
-	h.n.woke = func(int, time.Time) {
+	h.n.wokeClear = func(int, time.Time, float64, time.Time) {
 		answered++
 		if answered == 1 {
 			panic("boom")
@@ -605,5 +697,161 @@ func TestAnswerActsOnlyOnTheNearestDevice(t *testing.T) {
 	h.n.Answer(w, func() bool { return true }, func() { acted++ })
 	if acted != 3 {
 		t.Errorf("alone: acted %d, want at once", acted)
+	}
+}
+
+// A detector that fires again on the same words (#661): the device that answered goes on saying so while
+// its turn is open, so the repeat on another device is told so and stands down.
+func TestARepeatFiringOfTheSameWordsOpensNoSecondTurn(t *testing.T) {
+	h := newHouse(t)
+	h.n.Woke(0)
+	h.wait(300 * time.Millisecond)
+	busy := true
+	h.n.busy = func() bool { return busy }
+	h.now = h.now.Add(1500 * time.Millisecond)
+	if !h.claimFrom("Kitchen", 25) {
+		t.Error("a repeat 1.8 s into the turn was not told the word was answered here")
+	}
+	busy = false
+	if h.claimFrom("Kitchen", 25) {
+		t.Error("a claim after the turn ended was told it was answered here")
+	}
+	busy = true
+	h.now = h.now.Add(2 * time.Second)
+	if h.claimFrom("Kitchen", 25) {
+		t.Error("a claim long after the word was told it was answered here, turn or not")
+	}
+
+}
+
+// Every device runs bestSince over the claims it heard from the others, and exactly one of them finds
+// nobody better: in a near-tie everyone measured, and in one where a claim has no mean (an older
+// device, or a wake Home Assistant confirmed).
+func TestEachDeviceSeesTheSameWinner(t *testing.T) {
+	f := func(v float64) *float64 { return &v }
+	at := time.Unix(1000, 0)
+	contests := map[string][]claim{
+		"measured near-tie": {
+			{From: "a", Word: "nora", Score: 10.4, Mean: f(5)},
+			{From: "b", Word: "nora", Score: 9.6, Mean: f(8)},
+			{From: "c", Word: "nora", Score: 3, Mean: f(9)},
+		},
+		"one unmeasured": {
+			{From: "a", Word: "nora", Score: 10.4, Mean: f(5)},
+			{From: "b", Word: "nora", Score: 9.6, Mean: f(8)},
+			{From: "old", Word: "nora", Score: 3},
+		},
+	}
+	want := map[string]string{"measured near-tie": "b", "one unmeasured": "a"}
+	for name, claims := range contests {
+		var winners []string
+		for i, mine := range claims {
+			n := &Nearest{}
+			for j, c := range claims {
+				if j != i {
+					n.others = append(n.others, arrived{claim: c, at: at})
+				}
+			}
+			if _, beaten := n.bestSince(at.Add(-time.Second), mine); !beaten {
+				winners = append(winners, mine.From)
+			}
+		}
+		if len(winners) != 1 || winners[0] != want[name] {
+			t.Errorf("%s: devices that think they won: %v, want only %s", name, winners, want[name])
+		}
+	}
+}
+
+// A confirmed claim arrives after one device has decided and before another does. With its mean, every
+// device compares the same way, so exactly one of them answers.
+func TestALateConfirmedClaimDoesNotSplitTheOrder(t *testing.T) {
+	f := func(v float64) *float64 { return &v }
+	at := time.Unix(1000, 0)
+	a := claim{From: "A", Word: "nora", Score: 10.4, Mean: f(5)}
+	b := claim{From: "B", Word: "nora", Score: 9.6, Mean: f(8)}
+	u := claim{From: "U", Word: "nora", Score: 9.8, Mean: f(6)}
+	views := map[string]struct {
+		mine   claim
+		others []claim
+	}{
+		"A, before U's claim": {a, []claim{b}},
+		"B, after it":         {b, []claim{a, u}},
+		"U":                   {u, []claim{a, b}},
+	}
+	var winners []string
+	for name, v := range views {
+		n := &Nearest{}
+		for _, c := range v.others {
+			n.others = append(n.others, arrived{claim: c, at: at})
+		}
+		if _, beaten := n.bestSince(at.Add(-time.Second), v.mine); !beaten {
+			winners = append(winners, name)
+		}
+	}
+	if len(winners) != 1 || winners[0] != "B, after it" {
+		t.Fatalf("devices that answer: %v, want only B", winners)
+	}
+}
+
+// U runs an older release: its unsure claim comes early with no mean, its confirmed one late. A decides
+// before the confirmed claim arrives and B after, but both have seen the unsure one, so both weigh the
+// word by score alone, as U does, and only A answers.
+func TestAnOlderDevicesUnsureClaimKeepsTheOrder(t *testing.T) {
+	f := func(v float64) *float64 { return &v }
+	at := time.Unix(1000, 0)
+	a := claim{From: "A", Word: "nora", Score: 10.4, Mean: f(5)}
+	b := claim{From: "B", Word: "nora", Score: 9.6, Mean: f(8)}
+	unsure := claim{From: "U", Word: unsurePrefix + "nora", Score: 9.8}
+	u := claim{From: "U", Word: "nora", Score: 9.8}
+	views := map[string]struct {
+		mine   claim
+		others []claim
+	}{
+		"A, before U's confirmed claim": {a, []claim{unsure, b}},
+		"B, after it":                   {b, []claim{unsure, a, u}},
+		"U":                             {u, []claim{a, b}},
+	}
+	var winners []string
+	for name, v := range views {
+		n := &Nearest{}
+		for _, c := range v.others {
+			n.others = append(n.others, arrived{claim: c, at: at})
+		}
+		if _, beaten := n.bestSince(at.Add(-time.Second), v.mine); !beaten {
+			winners = append(winners, name)
+		}
+	}
+	if len(winners) != 1 || winners[0] != "A, before U's confirmed claim" {
+		t.Fatalf("devices that answer: %v, want only A", winners)
+	}
+}
+
+// Claims signed with the house word stay on the local network: tailnet and upstream CGNAT addresses are
+// refused before connecting, while a home LAN numbered in 100.64.0.0/10 is still let through.
+func TestClaimsRefuseTailnetAndCGNATPeers(t *testing.T) {
+	wasNets := web.LocalNets
+	t.Cleanup(func() { web.LocalNets = wasNets })
+	web.LocalNets = func() (bool, []netip.Prefix) {
+		return true, []netip.Prefix{netip.MustParsePrefix("192.0.2.0/24")}
+	}
+	for _, bad := range []string{"100.64.0.20:8181", "[fd7a:115c:a1e0::5]:8181", "[::ffff:100.64.0.20]:8181"} {
+		if err := claimControl("tcp", bad, nil); err == nil {
+			t.Errorf("claimControl(%q) = nil, want refused", bad)
+		}
+	}
+	for _, ok := range []string{"192.0.2.10:8181", "127.0.0.1:8181"} {
+		if err := claimControl("tcp", ok, nil); err != nil {
+			t.Errorf("claimControl(%q) = %v, want nil", ok, err)
+		}
+	}
+
+	web.LocalNets = func() (bool, []netip.Prefix) {
+		return true, []netip.Prefix{netip.MustParsePrefix("100.64.1.0/24")}
+	}
+	if err := claimControl("tcp", "100.64.1.41:8181", nil); err != nil {
+		t.Errorf("claimControl on a 100.64.1.0/24 home LAN = %v, want nil", err)
+	}
+	if err := claimControl("tcp", "100.64.0.20:8181", nil); err == nil {
+		t.Error("claimControl allowed a tailnet address outside the 100.64.1.0/24 home LAN")
 	}
 }

@@ -18,10 +18,13 @@ import (
 	"github.com/HuskerMinion/techo5/echod/internal/feature/announce"
 	"github.com/HuskerMinion/techo5/echod/internal/feature/btaudio"
 	"github.com/HuskerMinion/techo5/echod/internal/feature/home"
+	"github.com/HuskerMinion/techo5/echod/internal/feature/houseword"
 	"github.com/HuskerMinion/techo5/echod/internal/feature/media"
 	"github.com/HuskerMinion/techo5/echod/internal/feature/notify"
 	"github.com/HuskerMinion/techo5/echod/internal/feature/phone"
 	"github.com/HuskerMinion/techo5/echod/internal/feature/remind"
+	"github.com/HuskerMinion/techo5/echod/internal/feature/takes"
+	"github.com/HuskerMinion/techo5/echod/internal/feature/voice"
 	"github.com/HuskerMinion/techo5/echod/internal/lib/hass"
 )
 
@@ -63,6 +66,11 @@ func TestShowScenesDraw(t *testing.T) {
 			callees: []phone.Callee{{Name: "a", Device: true}, {Name: "b", Device: true}, {Name: "c", Device: true},
 				{Name: "d", Number: "15551234567"}, {Name: "e", Number: "106"}}},
 		"drawer-call-empty": {now: at, phase: "idle", weather: sky, showDrawer: true, drawerTab: drawerCall},
+		// The drawer over the dashboard: the page stays behind it, not the clock.
+		"dashboard-drawer-call": {now: at, phase: "idle", weather: sky, showDash: true, dashMode: config.DashboardDrawn, drawn: fourControls(),
+			showDrawer: true, drawerTab: drawerCall, demo: true,
+			callees: []phone.Callee{{Name: "a", Device: true}, {Name: "b", Device: true}, {Name: "c", Device: true},
+				{Name: "d", Number: "15551234567"}, {Name: "e", Number: "106"}}},
 		"nowplaying": {now: at, phase: "idle", nowPlaying: true, playing: true, weather: sky,
 			radio: home.Radio{Now: "KXYZ 101.1", Title: "Take It Easy", Artist: "Eagles"}},
 		// Words in a script none of the screen's fonts has: boxes, unless a font of one's own has it.
@@ -71,22 +79,59 @@ func TestShowScenesDraw(t *testing.T) {
 		// Music Assistant's track, carried over Sendspin: named, with the three buttons.
 		"nowplaying-music-assistant": {now: at, phase: "idle", nowPlaying: true, playing: true, weather: sky,
 			radio: home.Radio{Playing: true, Now: "Music Assistant", Title: "Some Jazz", Artist: "The Quartet", Music: true}},
+		// Live Music Assistant radio with a song and artist: the station joins the source line.
+		"nowplaying-music-assistant-radio": {now: at, phase: "idle", nowPlaying: true, playing: true, weather: sky,
+			radio: home.Radio{Playing: true, Now: "Music Assistant  ·  YES 933", Title: "Take It Easy", Artist: "Eagles", Music: true}},
 		// With Music Assistant set up: the Library button at the right end of the foot, back to the library.
-		"nowplaying-library": {now: at, phase: "idle", nowPlaying: true, playing: true, weather: sky, libraryWord: "Library",
+		"nowplaying-library": {now: at, phase: "idle", nowPlaying: true, playing: true, weather: sky, libraryWord: "Library", queue: true,
 			bt:    btaudio.State{Connected: "Phone"},
 			radio: home.Radio{Playing: true, Now: "Music Assistant", Title: "Some Jazz", Artist: "The Quartet", Music: true}},
-		"nowplaying-modern-library": {now: at, phase: "idle", nowPlaying: true, modernMusic: true, playing: true, weather: sky, libraryWord: "Bibliothèque",
+		"nowplaying-modern-library": {now: at, phase: "idle", nowPlaying: true, modernMusic: true, playing: true, weather: sky, libraryWord: "Bibliothèque", queue: true,
 			radio:         home.Radio{Now: "Music Assistant", Title: "After the Rain", Artist: "The Glass Hours", Thumb: previewMusicCover()},
 			musicPosition: media.Position{At: at, Pos: 86 * time.Second, Dur: 222 * time.Second, Rate: 1}},
 		// An audiobook from the library: back and forward 30 seconds, and its speed beside the Library button.
-		"nowplaying-book": {now: at, phase: "idle", nowPlaying: true, playing: true, weather: sky, libraryWord: "Library", spoken: true, speed: 1.25,
+		"nowplaying-book": {now: at, phase: "idle", nowPlaying: true, playing: true, weather: sky, libraryWord: "Library", queue: true, spoken: true, speed: 1.25,
 			radio: home.Radio{Playing: true, Now: "Music Assistant", Title: "Northern Lights", Artist: "Ann Author"}},
-		"nowplaying-modern-book": {now: at, phase: "idle", nowPlaying: true, modernMusic: true, playing: true, weather: sky, libraryWord: "Library",
+		"nowplaying-modern-book": {now: at, phase: "idle", nowPlaying: true, modernMusic: true, playing: true, weather: sky, libraryWord: "Library", queue: true,
 			spoken: true, speed: 1,
 			radio:         home.Radio{Now: "Music Assistant", Title: "Northern Lights", Artist: "Ann Author", Thumb: previewMusicCover()},
 			musicPosition: media.Position{At: at, Pos: 1500 * time.Second, Dur: 3600 * time.Second, Rate: 1}},
+		// A song Music Assistant can move through: back 15 and forward 30 seconds, above the Library button on
+		// the classic page and under the three buttons on the modern one.
+		"nowplaying-seek": {now: at, phase: "idle", nowPlaying: true, playing: true, weather: sky, libraryWord: "Library", queue: true, seek: true,
+			radio: home.Radio{Playing: true, Now: "Music Assistant", Title: "Some Jazz", Artist: "The Quartet", Music: true}},
+		"nowplaying-modern-seek": {now: at, phase: "idle", nowPlaying: true, modernMusic: true, playing: true, weather: sky, libraryWord: "Library", queue: true, seek: true,
+			radio:         home.Radio{Now: "Music Assistant", Title: "After the Rain", Artist: "The Glass Hours", Thumb: previewMusicCover()},
+			musicPosition: media.Position{At: at, Pos: 86 * time.Second, Dur: 222 * time.Second, Rate: 1}},
+		// How far into the song it is, on the classic page: beside the label, with the time each side.
+		// Spotify's only shows; Music Assistant's is one to seek on, here with a finger choosing a place
+		// on it (the knob, and the time it would go to). The modern page's the same way.
+		"nowplaying-position": {now: at, phase: "idle", nowPlaying: true, playing: true, weather: sky,
+			radio:         home.Radio{Playing: true, Now: "Spotify", Title: "Take It Easy", Artist: "Eagles", Music: true},
+			musicPosition: media.Position{At: at, Pos: 86 * time.Second, Dur: 222 * time.Second, Rate: 1}},
+		// A phone over Bluetooth that names its song over AVRCP (#792): the song under the phone's name,
+		// with how far into it the phone is, a bar only to show. One that names nothing has its name alone.
+		"nowplaying-bluetooth": {now: at, phase: "idle", nowPlaying: true, playing: true, weather: sky,
+			radio:         home.Radio{Playing: true, Now: media.BluetoothPrefix + "Redmi 12", Title: "Take It Easy", Artist: "Eagles", Album: "Eagles", Music: true},
+			musicPosition: media.Position{At: at, Pos: 86 * time.Second, Dur: 222 * time.Second, Rate: 1}},
+		"nowplaying-modern-bluetooth": {now: at, phase: "idle", nowPlaying: true, modernMusic: true, playing: true, weather: sky,
+			radio:         home.Radio{Playing: true, Now: media.BluetoothPrefix + "Redmi 12", Title: "Take It Easy", Artist: "Eagles", Album: "Eagles", Music: true},
+			musicPosition: media.Position{At: at, Pos: 86 * time.Second, Dur: 222 * time.Second, Rate: 1}},
+		"nowplaying-bluetooth-unnamed": {now: at, phase: "idle", nowPlaying: true, playing: true, weather: sky,
+			radio: home.Radio{Playing: true, Now: media.BluetoothPrefix + "Redmi 12", Music: true}},
+		"nowplaying-seekbar": {now: at, phase: "idle", nowPlaying: true, playing: true, weather: sky, libraryWord: "Library", queue: true, seek: true,
+			radio:         home.Radio{Playing: true, Now: "Music Assistant", Title: "Some Jazz", Artist: "The Quartet", Music: true},
+			musicPosition: media.Position{At: at, Pos: 86 * time.Second, Dur: 222 * time.Second, Rate: 1},
+			musicSeek:     seekView{route: seekMusic, dur: 222 * time.Second, shown: true, to: 160 * time.Second}},
+		"nowplaying-modern-seekbar": {now: at, phase: "idle", nowPlaying: true, modernMusic: true, playing: true, weather: sky, libraryWord: "Library", queue: true, seek: true,
+			radio:         home.Radio{Now: "Music Assistant", Title: "After the Rain", Artist: "The Glass Hours", Thumb: previewMusicCover()},
+			musicPosition: media.Position{At: at, Pos: 86 * time.Second, Dur: 222 * time.Second, Rate: 1},
+			musicSeek:     seekView{route: seekMusic, dur: 222 * time.Second, shown: true, to: 160 * time.Second}},
 		"nowplaying-music-assistant-paused": {now: at, phase: "idle", nowPlaying: true, paused: true, weather: sky,
 			radio: home.Radio{Now: "Music Assistant", Title: "Some Jazz", Artist: "The Quartet", Music: true}},
+		// A station tapped and not playing yet: the page is up at once and says so.
+		"nowplaying-starting":        {now: at, phase: "idle", nowPlaying: true, weather: sky, radio: home.Radio{Chosen: "KXYZ 101.1"}},
+		"nowplaying-modern-starting": {now: at, phase: "idle", nowPlaying: true, modernMusic: true, weather: sky, radio: home.Radio{Chosen: "KXYZ 101.1"}},
 		"nowplaying-modern": {now: at, phase: "idle", nowPlaying: true, modernMusic: true, playing: true, weather: sky,
 			radio:         home.Radio{Now: "Music Assistant", Title: "After the Rain", Artist: "The Glass Hours", Thumb: previewMusicCover()},
 			musicPosition: media.Position{At: at, Pos: 86 * time.Second, Dur: 222 * time.Second, Rate: 1}},
@@ -101,6 +146,22 @@ func TestShowScenesDraw(t *testing.T) {
 		"weather-partly-night": {now: at, phase: "idle", weather: home.Weather{Condition: home.PartlyCloudyNight, Temp: "58°"}, forecast: week, showWeather: true},
 		"weather-clear-night":  {now: at, phase: "idle", weather: home.Weather{Condition: "clear-night", Temp: "58°"}, forecast: week, showWeather: true},
 		"setup-ask":            {now: at, phase: "idle", weather: sky, setupAsking: true},
+		// Another device offering its house word (#786): the code to compare, and the same two answers.
+		"house-word-ask": {now: at, phase: "idle", weather: sky, setupAsking: true,
+			join: houseword.Ask{ID: "1", From: "Kitchen", Address: "192.0.2.7", Code: "042 917"}},
+		// An offer whose sender is not where the device of that name is on the network.
+		"house-word-elsewhere": {now: at, phase: "idle", weather: sky, setupAsking: true,
+			join: houseword.Ask{ID: "1", From: "Kitchen", Address: "192.0.2.99", Code: "042 917", Elsewhere: true}},
+		// An offer whose name two devices on the network answer to.
+		"house-word-doubled": {now: at, phase: "idle", weather: sky, setupAsking: true,
+			join: houseword.Ask{ID: "1", From: "Kitchen", Address: "192.0.2.7", Code: "042 917", Elsewhere: true, Doubled: true}},
+		// Record wake word: asked for on the setup page, a take to say now, and one not heard and asked again.
+		"record-word-armed": {now: at, phase: "idle", weather: sky, setupAsking: true,
+			takes: takes.Card{ID: 2, Phase: takes.Armed, Run: true, Take: 1, Of: 20, Gap: 3 * time.Second}},
+		"record-word-take": {now: at, phase: "idle", weather: sky, setupAsking: true,
+			takes: takes.Card{ID: 2, Phase: takes.Recording, Run: true, Take: 7, Of: 20, Gap: 3 * time.Second, Listening: true}},
+		"record-word-again": {now: at, phase: "idle", weather: sky, setupAsking: true,
+			takes: takes.Card{ID: 2, Phase: takes.Recording, Run: true, Take: 7, Of: 20, Gap: 3 * time.Second, Missed: true}},
 		"announcement": {now: at, phase: "idle", weather: sky, showAnnouncement: true,
 			announcement: announce.Message{From: "Kitchen", Text: "dinner is ready"}},
 		"announcement-voice": {now: at, phase: "idle", weather: sky, showAnnouncement: true,
@@ -119,9 +180,9 @@ func TestShowScenesDraw(t *testing.T) {
 				Message: "The washing machine is done"}},
 		// The device's own notes (home/hint.go): a station Home Assistant never started, the star refused.
 		"notification-radio-hint": {now: at, phase: "idle", weather: sky, showNotification: true,
-			notification: notify.Notification{Kind: notify.Text, Title: "Radio", Message: home.NoStartHint, Own: true}},
+			notification: notify.Notification{Kind: notify.Text, Title: "Radio", Message: home.HintText(home.NoStartHint), Own: true}},
 		"notification-favorite-hint": {now: at, phase: "idle", weather: sky, showNotification: true,
-			notification: notify.Notification{Kind: notify.Text, Title: "Favorites", Message: home.FavoriteHint, Own: true}},
+			notification: notify.Notification{Kind: notify.Text, Title: "Favorites", Message: home.HintText(home.FavoriteHint), Own: true}},
 		"notification-no-title": {now: at, phase: "idle", weather: sky, showNotification: true,
 			notification: notify.Notification{Kind: notify.Text, Message: "The washing machine is done"}},
 		"notification-unknown-icon": {now: at, phase: "idle", weather: sky, showNotification: true,
@@ -138,6 +199,9 @@ func TestShowScenesDraw(t *testing.T) {
 			Start:   at.Add(3 * time.Hour), End: at.Add(4 * time.Hour)}},
 		"popup-all-day": {now: at, phase: "idle", weather: sky, popup: &hass.Event{Summary: "Trash day", AllDay: true,
 			Start: at, End: at.Add(24 * time.Hour)}},
+		// The update dialog over the clock, part-way through its download.
+		"update-dialog": {now: at, phase: "idle", weather: sky, updateActive: true, updatePhase: "downloading",
+			updateProgress: 0.42, updateTarget: "1.6.35"},
 		"notification-under-reminder": {now: at, phase: "idle", weather: sky, showReminder: true,
 			reminder: remind.Reminder{Label: "Take the trash out"}, showNotification: true,
 			notification: notify.Notification{Kind: notify.Text, Message: "hidden under the reminder"}},
@@ -177,7 +241,15 @@ func TestShowScenesDraw(t *testing.T) {
 		// Muted, on the pages the header has to carry it onto. The ringing one is why the header
 		// exists: an alarm sounding on a device that cannot hear "stop" used to look exactly like one
 		// that could.
-		"muted-clock": {now: at, phase: "idle", weather: sky, muted: true},
+		"muted-clock":           {now: at, phase: "idle", weather: sky, muted: true},
+		"lost-home-clock":       {now: at, phase: "idle", weather: sky, linkDown: linkNoHome},
+		"lost-wifi-muted-clock": {now: at, phase: "idle", weather: sky, muted: true, linkDown: linkNoWifi},
+		// A request that failed, in each kind of turn screen: one line where the answer would be.
+		"turn-failed-classic":       {now: at, phase: "lingering", heard: "Turn off the porch light", failed: voice.FailedNoHome},
+		"turn-failed-classic-alone": {now: at, phase: "lingering", failed: voice.FailedNoAssistant},
+		"turn-failed-bars": {now: at, phase: "lingering", heard: "Turn off the porch light", failed: voice.FailedTimeout,
+			eq: &eqView{level: make([]float64, eqBands), peak: make([]float64, eqBands), quiet: true}},
+		"turn-failed-captions": {now: at, phase: "idle", weather: sky, cue: "lingering", failed: voice.FailedError},
 		"muted-ringing-alarm": {now: at, phase: "idle", muted: true,
 			ring: ringState{alarm: &alarm.Ring{Label: "Wake up"}, snoozable: true}, snooze: 9},
 		"muted-call": {now: at, phase: "idle", muted: true,
@@ -213,13 +285,26 @@ func TestShowScenesDraw(t *testing.T) {
 			sheet: settings{cat: catDisplay, brightness: 70, cardScroll: 420}},
 		"settings-display-end": {now: at, phase: "idle", showSheet: true,
 			sheet: settings{cat: catDisplay, brightness: 70, cardScroll: 2000}},
+		// The volume slider over Now Playing (#825), from the speaker beside forward: here another room's
+		// player followed, so the slider is its volume, named for it; on the strip and the modern page,
+		// this device's own.
+		"nowplaying-volume": {now: at, phase: "idle", nowPlaying: true, playing: true, weather: sky, libraryWord: "Library", queue: true,
+			radio:     home.Radio{Followed: true, Playing: true, Now: "Kitchen", Title: "Some Jazz", Artist: "The Quartet", Music: true},
+			volSlider: volumeSliderView{open: true, target: volumeTarget{followed: true, name: "Kitchen", level: 0.43}}},
+		"nowplaying-modern-volume": {now: at, phase: "idle", nowPlaying: true, modernMusic: true, playing: true, weather: sky,
+			radio:         home.Radio{Now: "Music Assistant", Title: "After the Rain", Artist: "The Glass Hours", Thumb: previewMusicCover()},
+			musicPosition: media.Position{At: at, Pos: 86 * time.Second, Dur: 222 * time.Second, Rate: 1},
+			volSlider:     volumeSliderView{open: true, target: volumeTarget{level: 0.6}}},
+		"clock-music-strip-volume": {now: at, phase: "idle", weather: sky, strip: true, playing: true, libraryWord: "Library", queue: true,
+			radio:     home.Radio{Now: "Music Assistant", Title: "Reason That I Sing", Artist: "Release", Music: true},
+			volSlider: volumeSliderView{open: true, target: volumeTarget{level: 0.2, muted: true}}},
 		"clock-music-strip": {now: at, phase: "idle", weather: sky, strip: true, playing: true,
 			radio: home.Radio{Now: "Music Assistant", Title: "Reason That I Sing", Artist: "Release", Music: true}},
 		// With Music Assistant set up: the Library button after forward, clear of the X.
-		"clock-music-strip-library": {now: at, phase: "idle", weather: sky, strip: true, playing: true, libraryWord: "Library",
+		"clock-music-strip-library": {now: at, phase: "idle", weather: sky, strip: true, playing: true, libraryWord: "Library", queue: true,
 			radio: home.Radio{Now: "Music Assistant", Title: "Reason That I Sing", Artist: "Release", Music: true}},
 		// An episode in the strip: back and forward 30 seconds.
-		"clock-music-strip-book": {now: at, phase: "idle", weather: sky, strip: true, playing: true, libraryWord: "Library", spoken: true, speed: 1,
+		"clock-music-strip-book": {now: at, phase: "idle", weather: sky, strip: true, playing: true, libraryWord: "Library", queue: true, spoken: true, speed: 1,
 			radio: home.Radio{Now: "Music Assistant", Title: "Harbor Lights, Episode 12", Artist: "Harbor Radio"}},
 		"clock-music-strip-paused": {now: at, phase: "idle", weather: sky, strip: true, paused: true,
 			radio: home.Radio{Now: "Music Assistant", Title: "A Very Long Song Title That Has To Be Cut Short", Artist: "Somebody", Music: true}},

@@ -11,6 +11,11 @@ PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 export PATH
 LOGDIR=/data/techo5-linux
 log() { echo "<14>techo5-boot: $*" > /dev/kmsg; echo "$(cut -d' ' -f1 /proc/uptime) $*" >> /run/boot.log; }
+# The boot log is root's alone: it names networks, addresses and the slots' history, and users other
+# than root run on the device (feature/addons). Made so before the first line goes in. Only the logs:
+# a umask for the whole script would reach the device nodes mdev makes and the sockets of what it starts.
+[ -e /run/boot.log ] || (umask 077; : > /run/boot.log)
+chmod 600 /run/boot.log 2>/dev/null
 
 # What differs between devices; the Echo Show 5's values unless the image carries its own.
 DATA_DEV=/dev/mmcblk0p16
@@ -44,26 +49,63 @@ fi
 # not from /proc. Root sees everything, as before. hidepid=2 rather than "invisible", which these 4.9
 # kernels do not know (5.8). Before anything that is not root starts.
 mount -o remount,hidepid=2 /proc 2>/dev/null || log "proc: hidepid=2 refused; other users' processes stay visible"
+# Users other than root run here (the receivers, the decoder, and add-ons, each as a user of its own:
+# feature/addons), and root's scripts write files of fixed names. With these off, a link or a file
+# another user left in a folder anyone can write to (/tmp, /run, /dev/shm) is followed or opened by root
+# as if it were root's own. The kernel's protections, where it has them: links in such a folder are
+# followed only when their owner is the follower or the folder's, and files and FIFOs there that root
+# does not own are not opened to create. And the kernel log, where a driver can print an address or a
+# name, is root's.
+for k in protected_symlinks:1 protected_hardlinks:1 protected_fifos:2 protected_regular:2; do
+	f=/proc/sys/fs/${k%%:*}
+	[ -w "$f" ] && echo "${k##*:}" > "$f" 2>/dev/null
+done
+[ -w /proc/sys/kernel/dmesg_restrict ] && echo 1 > /proc/sys/kernel/dmesg_restrict
+# Paired Bluetooth keyboards must never trigger a VT Ctrl+Alt+Del reboot or Magic SysRq.
+[ -w /proc/sys/kernel/ctrl-alt-del ] && echo 0 > /proc/sys/kernel/ctrl-alt-del
+[ -w /proc/sys/kernel/sysrq ] && echo 0 > /proc/sys/kernel/sysrq
 mountpoint -q /sys || mount -t sysfs sysfs /sys
 if ! mountpoint -q /dev; then
 	mount -t tmpfs -o mode=0755 tmpfs /dev
 	mkdir -p /dev/pts
 	mount -t devpts devpts /dev/pts
 fi
-mountpoint -q /run || mount -t tmpfs tmpfs /run
+# /run 0755, root's: a tmpfs made without a mode is 1777, which anyone can write to, and the daemon and
+# these scripts use fixed names in it (a DHCP script, pid files, the receivers' folder) as root. Users
+# other than root run here (feature/addons). An initramfs from before this mounted it 1777: put right
+# here, before anything that is not root starts.
+mountpoint -q /run || mount -t tmpfs -o mode=0755 tmpfs /run
+chown 0:0 /run && chmod 755 /run
 mountpoint -q /tmp || mount -t tmpfs tmpfs /tmp
+# /tmp and /var/tmp are memory, and anyone can write to them: bounded, so a program of a user other
+# than root (an add-on) that fills them cannot take the memory the daemon needs. TECHO5's own scripts
+# keep nothing there (techo5-lib.sh, t5_tmp); 32 MB is plenty for what else might, on the smallest
+# board (a Dot 2, about 445 MB free).
+mount -o remount,size=32m,mode=1777 /tmp 2>/dev/null || log "tmp: could not bound /tmp"
 # POSIX shared memory, where nqptp keeps the clock AirPlay 2's receiver reads (feature/streaming): mdev and
 # devtmpfs make no /dev/shm, and without it the daemon keeps the classic receiver.
 mkdir -p /dev/shm
 mountpoint -q /dev/shm || mount -t tmpfs -o mode=1777,size=1m tmpfs /dev/shm
-mountpoint -q /data || mount -t ext4 -o noatime $DATA_DEV /data
+# Check userdata before mounting (or unmount and repair an already-mounted /data when ext4 recorded
+# errors or a next-boot check was asked for: techo5-lib.sh, t5_data_fsck), and mount with commit=60 to
+# spare the eMMC (t5_data_commit), falling back to the old options if commit=60 is refused.
+t5_data_fsck "$LOGDIR"
+t5_data_commit
 # A board with no store (STORE_DEV=none: the Surface RT) skips it: mounting a name that is no block
 # device leaves "Can't lookup blockdev" in the kernel log.
 mountpoint -q /store || { [ -b "$STORE_DEV" ] && mount -t ext4 -o ro,noatime $STORE_DEV /store; }
 # The root is read-only; what needs writing lives on tmpfs or userdata.
-mount -t tmpfs tmpfs /var/log
-mount -t tmpfs tmpfs /var/tmp
+# 0755, and the logs in it root's alone (techo5-lib.sh, t5_private_logs): a tmpfs without a mode is 1777.
+mount -t tmpfs -o mode=0755 tmpfs /var/log
+mount -t tmpfs -o size=16m,mode=1777 tmpfs /var/tmp
 mkdir -p /run/lock /run/techo5 $LOGDIR /data/misc/techo5/models
+# The daemon's state (the Home Assistant key and token, the Wi-Fi's password, the SSH host keys) and the
+# logs are root's alone, as on the Dot: users other than root run here (feature/addons), and a file
+# made 0644 in a folder others can get through is theirs to read. The add-ons live apart, in
+# /data/techo5-addons, so their users need nothing in these. /run/techo5 is root's scratch folder too
+# (techo5-lib.sh, t5_tmp).
+chmod 700 $LOGDIR /data/misc/techo5 /run/techo5 2>/dev/null
+chmod 600 $LOGDIR/*.log $LOGDIR/*.log.1 $LOGDIR/techo5.log* 2>/dev/null
 # With the boot layer (techo5-lib.sh, t5_boot_layer) the kernel comes with the slot
 # (slots/<x>/boot/boot.img) and the boot partition holds the boot layer: the kernel update is off.
 if [ -n "${KERNEL_UPDATE:-}" ] && t5_boot_layer; then
@@ -147,7 +189,7 @@ echo /sbin/mdev > /proc/sys/kernel/hotplug
 mdev -s
 # mdev, with no rules, makes every node root's alone (0660), these too, which every program may use
 # (the video decoder's user among them).
-chmod 666 /dev/null /dev/zero /dev/full /dev/random /dev/urandom /dev/tty 2>/dev/null
+chmod 666 /dev/null /dev/zero /dev/full /dev/random /dev/urandom /dev/tty /dev/ptmx 2>/dev/null
 mkdir -p /dev/graphics
 [ -e /dev/fb0 ] && ln -sf /dev/fb0 /dev/graphics/fb0
 # The 2nd gen Show 5 on mainline (mtk-cpufreq, schedutil): let schedutil change the CPU frequency at
@@ -267,16 +309,58 @@ export UDHCPC_SCRIPT=/etc/techo5/udhcpc.sh
 # Modules the Wi-Fi driver needs loaded first (WIFI_PRE_MODULES, device.conf: athena's prealloc).
 for m in ${WIFI_PRE_MODULES:-}; do
 	n=$(basename "$m" .ko | tr - _)
-	grep -q "^$n " /proc/modules || insmod "$m" 2>/tmp/insmod.err || log "wifi: insmod $m failed: $(cat /tmp/insmod.err)"
+	grep -q "^$n " /proc/modules || insmod "$m" 2>"$(t5_tmp)/insmod.err" || log "wifi: insmod $m failed: $(cat "$(t5_tmp)/insmod.err")"
 done
+# The Wi-Fi driver's own settings (WIFI_DRIVER_CONF, device.conf: the Echo Spot): its line in config.txt
+# beside its NVRAM in the vendor tree, which Broadcom's bcmdhd reads as it loads. The Spot's is
+# disable_proptx=1: without it the driver turns its packet flow control on whenever an access point is
+# up, and the Spot's own packets on the sign-in hotspot (feature/portal) stall the Wi-Fi link. Written
+# into the store's tree and the booted slot's before the driver loads, so it holds from this boot on.
+if [ -n "${WIFI_DRIVER_CONF:-}" ]; then
+	stale=
+	for d in /store/vendor "/store/slots/$(cat /run/techo5/slot 2>/dev/null)/vendor"; do
+		[ -d "$d/firmware" ] && ! grep -qxF "$WIFI_DRIVER_CONF" "$d/firmware/config.txt" 2>/dev/null && stale="$stale $d"
+	done
+	if [ -z "$stale" ]; then
+		:
+	elif mount -o remount,rw /store; then
+		for d in $stale; do
+			# Its own line only: any other line the file already had stays as it was.
+			f="$d/firmware/config.txt"
+			{ grep -v "^${WIFI_DRIVER_CONF%%=*}=" "$f" 2>/dev/null; printf '%s\n' "$WIFI_DRIVER_CONF"; } > "$f.new" && mv "$f.new" "$f" || log "wifi: driver settings not written in $d"
+		done
+		sync
+		mount -o remount,ro /store || log "wifi: the store stayed writable"
+		log "wifi: driver settings written in$stale"
+	else
+		log "wifi: the store could not be made writable for the driver settings"
+	fi
+fi
+# The screen is the daemon's, which starts only once this script ends, so the boot gives Wi-Fi a short
+# while here: 20 s to join, 10 for a lease. A network that takes longer is waited for by the supplicant
+# and the DHCP client, which go on in the background, and the keeper below sets the clock once the
+# address comes; the daemon takes an address that comes late as it takes one from a join on the screen.
+# The full 60 and 30 kept the logo up for a minute and a half when the router gave no lease at all.
+WIFI_WAIT=20 WIFI_LEASE_WAIT=10
 t5_wifi_up $WIFI_MODULE $LOGDIR/wpa_supplicant.conf
+unset WIFI_WAIT WIFI_LEASE_WAIT
+# The sign-in hotspot is offered on such a unit only once the driver has said it took the setting, its
+# own "key = value" line as it loads, never on the file alone (feature/portal, here_spot.go).
+if [ -n "${WIFI_DRIVER_CONF:-}" ] && dmesg | grep -qF "${WIFI_DRIVER_CONF%%=*} = ${WIFI_DRIVER_CONF#*=}"; then
+	: > /run/techo5/wifi-ap-ready
+	log "wifi: driver settings in effect ($WIFI_DRIVER_CONF)"
+fi
 # Networks written into the file by hand reach a supplicant that started without any
 # (WIFI_CONF_WATCH, device.conf: athena).
 [ "${WIFI_CONF_WATCH:-}" = 1 ] && t5_wifi_watch $LOGDIR/wpa_supplicant.conf
 
 # SSH is echod's (feature/security): off unless switched on, and only with a key on userdata.
 if [ -n "$IP" ]; then
+	# 15 s, not the 40 later tries get: a network that wants a sign-in on a web page lets no time
+	# server through until somebody signs in, and the ntpd started next sets the clock when it can.
+	NTP_WAIT=15
 	t5_ntp
+	unset NTP_WAIT
 	ntpd -S /etc/techo5/ntp-event.sh $(t5_ntp_peers) > /dev/null 2>&1
 fi
 
@@ -307,7 +391,7 @@ t5_bt_up "$BT_MODULE" /var/log
 					/usr/local/sbin/techo5-net renew
 				else
 					killall udhcpc 2>/dev/null
-					udhcpc -i wlan0 -b -R -t 10 -p /run/udhcpc.pid -s "${UDHCPC_SCRIPT:-/usr/share/udhcpc/default.script}" > /tmp/udhcpc.log 2>&1
+					udhcpc -i wlan0 -B -b -R -t 10 -p /run/udhcpc.pid -s "${UDHCPC_SCRIPT:-/usr/share/udhcpc/default.script}" > "$(t5_tmp)/udhcpc.log" 2>&1
 				fi
 			fi
 			# The clock is set once there is an address. When Wi-Fi takes longer than the boot

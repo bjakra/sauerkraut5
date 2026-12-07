@@ -17,6 +17,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	esphome "github.com/ygelfand/go-esphome-device"
@@ -70,6 +71,8 @@ type Feature struct {
 	back   *esphome.Select
 	tiles  *esphome.Select
 	layout *esphome.Select
+	// handle shows the handle on the drawn page's left edge (#564).
+	handle *esphome.Switch
 
 	mu        sync.Mutex
 	stream    *stream  // while the page is up in streamed mode
@@ -84,6 +87,8 @@ type Feature struct {
 	// When the page last asked for each: a session nobody has asked for in a while is closed, however
 	// the page went away - a turn, the screen going dark, the night.
 	streamUsed, drawnUsed time.Time
+	// fieldSeq counts what dashcast servers have said about the streamed page's field (Field.Seq).
+	fieldSeq atomic.Uint64
 
 	// look asks Run to list Home Assistant's dashboards now; relist is a changed list whose reconnect
 	// is waiting for the device to be idle, and relisted when the last one was asked for (relistDue).
@@ -145,6 +150,14 @@ func Get() *Feature {
 					Category: esphome.CategoryConfig,
 				},
 			},
+			handle: &esphome.Switch{
+				Base: esphome.Base{
+					ObjectID: "screen_dashboard_handle",
+					Name:     "Show dashboard handle",
+					Icon:     "mdi:drag-vertical-variant",
+					Category: esphome.CategoryConfig,
+				},
+			},
 			board: &esphome.Select{
 				Base: esphome.Base{
 					ObjectID: "screen_dashboard_view",
@@ -174,6 +187,7 @@ func Get() *Feature {
 			slog.Info("dashboard: header", "hidden", on)
 			f.setMode(f.Mode())
 		}
+		f.handle.OnCommand = func(on bool) { _ = f.ChooseHandle(on) }
 		shared = f
 	})
 	return shared
@@ -184,7 +198,7 @@ func (f *Feature) Name() string { return "dashboard" }
 func (f *Feature) Entities() []esphome.Entity {
 	es := []esphome.Entity{f.mode, f.idle, f.kiosk, f.board, f.back}
 	if hasTiles {
-		es = append(es, f.tiles, f.layout)
+		es = append(es, f.tiles, f.layout, f.handle)
 	}
 	return es
 }
@@ -194,6 +208,7 @@ func (f *Feature) Restore(c config.Config) {
 	f.idle.Set(c.Dashboard.Idle)
 	slog.Info("restored", "what", f.idle.ObjectID, "using", c.Dashboard.Idle)
 	f.kiosk.Set(c.Dashboard.Kiosk)
+	f.handle.Set(!c.Dashboard.HideHandle)
 	opts, chosen := boardOptions(c.Dashboard)
 	f.boardOpts.Restore(opts)
 	f.board.Set(chosen)
@@ -227,18 +242,14 @@ func (f *Feature) listBoards(d config.Dashboard) {
 // showing.
 func boardOptions(d config.Dashboard) (opts []string, chosen string) {
 	opts, chosen = []string{automatic}, automatic
-	size := len(automatic)
 	path := listedPath(d.Path, d.Known)
-	for _, b := range d.Known {
-		mine := b.Path == path
-		// Capped as home's selects are (home.roomFor, #136): all the options go in one message, and one
-		// over 64 KiB breaks the device's connection to Home Assistant. The chosen one always stays.
-		if !mine && (len(opts) >= boardsMax || size+len(b.Label) > boardBytes) {
+	keep := fitBoards(d.Known, path)
+	for i, b := range d.Known {
+		if !keep[i] {
 			continue
 		}
 		opts = append(opts, b.Label)
-		size += len(b.Label)
-		if mine {
+		if b.Path == path {
 			chosen = b.Label
 		}
 	}
@@ -247,6 +258,43 @@ func boardOptions(d config.Dashboard) (opts []string, chosen string) {
 		chosen = d.Path
 	}
 	return opts, chosen
+}
+
+// fitBoards is which of known the list has room for, the one at path always among them. The list is
+// capped as home's selects are (home.roomFor, #136): all the options go in one message, and one over
+// 64 KiB breaks the device's connection to Home Assistant. Every view of a dashboard is a choice of
+// its own, and Home Assistant lists a new dashboard last, so cutting the list where it fills cut every
+// dashboard made after that, however long one waited for it (#743). So each dashboard gets one place
+// first, its first view, and views beyond that fill the room that is left.
+func fitBoards(known []config.DashboardChoice, path string) []bool {
+	keep := make([]bool, len(known))
+	n, size := 1, len(automatic) // Automatic is always first
+	take := func(i int) {
+		b := known[i]
+		if keep[i] || (b.Path != path && (n >= boardsMax || size+len(b.Label) > boardBytes)) {
+			return
+		}
+		keep[i] = true
+		n++
+		size += len(b.Label)
+	}
+	for i, b := range known {
+		if b.Path == path {
+			take(i)
+		}
+	}
+	firsts := make(map[string]bool)
+	for i, b := range known {
+		dash, _, _ := strings.Cut(b.Path, "/")
+		if !firsts[dash] {
+			firsts[dash] = true
+			take(i)
+		}
+	}
+	for i := range known {
+		take(i)
+	}
+	return keep
 }
 
 // listedPath is the path the list has for a view reached by another name, so that going to it adds
@@ -405,8 +453,17 @@ func (f *Feature) listOnce(ctx context.Context) {
 		slog.Error("saving the dashboards failed", "err", err)
 		return
 	}
-	slog.Info("dashboard: Home Assistant's dashboards", "count", len(known))
-	f.listBoards(config.Get().Dashboard)
+	d := config.Get().Dashboard
+	// The views the list had no room for, said so a dashboard missing from the select has a reason in
+	// the log (#743).
+	left := 0
+	for _, kept := range fitBoards(known, listedPath(d.Path, known)) {
+		if !kept {
+			left++
+		}
+	}
+	slog.Info("dashboard: Home Assistant's dashboards", "count", len(known), "left out", left)
+	f.listBoards(d)
 	f.mu.Lock()
 	f.relist = true
 	f.mu.Unlock()

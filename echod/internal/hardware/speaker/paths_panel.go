@@ -39,15 +39,7 @@ const (
 // DRAMHold is an Echo Show workaround; nothing here.
 const DRAMHold = ""
 
-// A mixer write, as the shared player applies it. A panel has no mixer, so none are made.
-type kctl struct {
-	name      string
-	value     string
-	level     int32
-	blob      []byte
-	ifPresent bool
-}
-
+// A panel has no mixer, so none of these sequences are populated.
 var (
 	initSequence []kctl
 	pathSequence = map[Output][]kctl{}
@@ -261,3 +253,7 @@ const (
 	hwTrimDB = 0.0
 	hwBits   = Bits
 )
+
+// ownVolumeTable is whether the unit's AFE.cfg volume table is used in place of firstCurves: only
+// on the 2nd gen Shows (paths_cronos.go).
+func ownVolumeTable() bool { return false }

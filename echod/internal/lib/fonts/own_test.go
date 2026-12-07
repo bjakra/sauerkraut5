@@ -56,7 +56,7 @@ func TestNoFolderNoFonts(t *testing.T) {
 	}
 	if f, _ := Face(Go, false, 30); f == nil {
 		t.Fatal("no face")
-	} else if _, ok := f.(*opentype.Face); !ok {
+	} else if !goAlone(f) {
 		t.Errorf("Go with no fonts of one's own is a %T", f)
 	}
 }
@@ -198,6 +198,44 @@ func TestOwnFontsLimit(t *testing.T) {
 	}
 	if err := AddOwn("z.ttf", bytes.NewReader(b)); err == nil {
 		t.Error("a font past the limit was taken")
+	}
+}
+
+// The fonts feature/cjkfont fetches do not count toward the owner's limits: with as many fonts of the
+// owner's own as the folder takes, the emoji fonts are still used, the color one first, and there is
+// still no room for another of the owner's.
+func TestFetchedFontsAreNotCountedAsTheOwners(t *testing.T) {
+	dir := ownDir(t)
+	b := bundled(t, "comicneue")
+	for i := range MaxOwnFiles {
+		write(t, dir, string(rune('a'+i))+".ttf", b)
+	}
+	emoji := bundled(t, "opensans")
+	write(t, dir, "zz-noto-emoji.ttf", emoji)
+	write(t, dir, "zz-fluent-emoji.ttf", emoji)
+	Rescan()
+	for _, o := range Own() {
+		if o.Problem != "" {
+			t.Errorf("%s is not used: %s", o.File, o.Problem)
+		}
+	}
+	var used []string
+	for _, e := range ownFonts() {
+		used = append(used, e.file)
+	}
+	if n := len(used); n != MaxOwnFiles+2 || used[n-2] != "zz-fluent-emoji.ttf" || used[n-1] != "zz-noto-emoji.ttf" {
+		t.Errorf("used %v", used)
+	}
+	if err := AddOwn("y.ttf", bytes.NewReader(b)); err == nil {
+		t.Error("a font past the owner's limit was taken")
+	}
+	// With one of the owner's taken out, there is room for one again.
+	if err := os.Remove(filepath.Join(dir, "a.ttf")); err != nil {
+		t.Fatal(err)
+	}
+	Rescan()
+	if err := AddOwn("y.ttf", bytes.NewReader(b)); err != nil {
+		t.Errorf("with room for one of the owner's: %v", err)
 	}
 }
 
@@ -373,4 +411,70 @@ func TestRefreshDoesNotWaitForALoad(t *testing.T) {
 	}
 	loading.Unlock()
 	<-done
+}
+
+// Uploaded fonts of the owner's own are offered in Families with unique Names, draw as Layer 0 with Go
+// and remaining own fonts as fallbacks, and exclude auto-fetched helper files (#839).
+func TestOwnFontOfferedAsPrimaryWithFallback(t *testing.T) {
+	dir := ownDir(t)
+	comic, err := files.ReadFile("files/comicneue/Regular.ttf")
+	if err != nil {
+		t.Fatal(err)
+	}
+	write(t, dir, "a-comic.ttf", comic)
+	write(t, dir, "b-comic-copy.ttf", comic)
+	write(t, dir, "zz-noto-emoji.ttf", comic)
+	Rescan()
+
+	val1 := OwnValue("a-comic.ttf")
+	val2 := OwnValue("b-comic-copy.ttf")
+	if !Known(val1) || !Known(val2) {
+		t.Fatalf("uploaded fonts not Known: %v %v", Known(val1), Known(val2))
+	}
+	if Known(OwnValue("zz-noto-emoji.ttf")) {
+		t.Fatal("auto-fetched helper font offered as primary")
+	}
+	// Duplicate sfnt names are disambiguated so Home Assistant's select options remain unique.
+	names := Names()
+	seen := map[string]bool{}
+	for _, n := range names {
+		if seen[n] {
+			t.Fatalf("duplicate option name %q in %v", n, names)
+		}
+		seen[n] = true
+	}
+
+	face, err := Face(val1, true, 36)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Missing glyph in Comic Neue ('♪') falls back cleanly to Go, while 'W' draws in Comic Neue.
+	if _, ok := face.GlyphAdvance('♪'); !ok {
+		t.Fatal("missing glyph did not fall back to Go")
+	}
+}
+
+// OwnByName finds an owner-installed font by display name, file stem or file name, ignores
+// auto-fetched helpers, and reports false for fonts not installed.
+func TestOwnByName(t *testing.T) {
+	dir := ownDir(t)
+	comic, err := files.ReadFile("files/comicneue/Regular.ttf")
+	if err != nil {
+		t.Fatal(err)
+	}
+	write(t, dir, "MyDisplay.ttf", comic)
+	write(t, dir, "zz-noto-emoji.ttf", comic)
+	Rescan()
+
+	want := OwnValue("MyDisplay.ttf")
+	for _, query := range []string{"Comic Neue", "comic neue", "Comic Neue Regular", "MyDisplay", "mydisplay.ttf"} {
+		if got, ok := OwnByName(query); !ok || got != want {
+			t.Errorf("OwnByName(%q) = %q, %v; want %q, true", query, got, ok, want)
+		}
+	}
+	for _, miss := range []string{"", "   ", "NotInstalled", "zz-noto-emoji", "zz-noto-emoji.ttf"} {
+		if got, ok := OwnByName(miss); ok {
+			t.Errorf("OwnByName(%q) = %q, true; want false", miss, got)
+		}
+	}
 }

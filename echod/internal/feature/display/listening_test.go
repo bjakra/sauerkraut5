@@ -28,7 +28,11 @@ func useSpoken(t *testing.T, answer func(command string, args map[string]any) (i
 		for { // an answer still on its way is let land before the next test starts afresh
 			spoken.mu.Lock()
 			asking := spoken.s.asking
-			spoken.s = spokenState{}
+			if !asking {
+				// Cleared only once nothing is asking: clearing asking itself let the wait end with a
+				// question still reading spokenFind as it was put back.
+				spoken.s = spokenState{}
+			}
 			spoken.mu.Unlock()
 			if !asking {
 				break
@@ -232,6 +236,24 @@ func TestTheSpeedButtonFits(t *testing.T) {
 				}
 				if !b.In(image.Rect(0, 0, size.X, size.Y)) {
 					t.Errorf("%v modern %v %q: speed %v off the screen", size, modern, lib, b)
+				}
+			}
+		}
+	}
+}
+
+// The speed button stays where it is as the speed goes round: one size for every speed (techo5#613).
+func TestTheSpeedButtonStaysPut(t *testing.T) {
+	for _, size := range []image.Point{{showWide, showHigh}, {show8Wide, show8High}} {
+		r := newRenderer(image.NewRGBA(image.Rect(0, 0, size.X, size.Y)))
+		for _, modern := range []bool{false, true} {
+			for _, lib := range []string{"", "Library", "Bibliothèque"} {
+				first := r.speedButton(speedWord(spokenSpeeds[0]), lib, modern)
+				for _, sp := range spokenSpeeds[1:] {
+					if b := r.speedButton(speedWord(sp), lib, modern); b != first {
+						t.Errorf("%v modern %v %q: %s at %v, %s at %v", size, modern, lib,
+							speedWord(spokenSpeeds[0]), first, speedWord(sp), b)
+					}
 				}
 			}
 		}

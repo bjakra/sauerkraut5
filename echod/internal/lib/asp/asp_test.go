@@ -247,6 +247,9 @@ var shapes = map[string][]struct {
 // a stock device. A tuning that does not look like this is not the one we think we are applying.
 func TestVendorFilterHasTheShapeWeMeasured(t *testing.T) {
 	v := vendorTuning(t)
+	if v.set.IIR != "" {
+		t.Skip("an IIR set; TestVendorCannoliHasTheShapeWeMeasured")
+	}
 	want, known := shapes[v.set.Name]
 	if !known {
 		// The Spot's was never measured this way; a filter with no bass lift at all is still wrong.
@@ -289,6 +292,9 @@ func TestVendorFilterHasTheShapeWeMeasured(t *testing.T) {
 
 func TestVendorMBCLIsTheOneWeBuiltFor(t *testing.T) {
 	v := vendorTuning(t)
+	if v.set.IIR != "" {
+		t.Skip("an IIR set has limiters, not an MBCL; TestVendorCannoliLimits")
+	}
 	m := v.mbcl
 
 	if len(m.Bands) != 4 || len(m.Crossovers) != 3 {
@@ -314,6 +320,11 @@ func TestVendorMBCLIsTheOneWeBuiltFor(t *testing.T) {
 		if b := m.Bands[0]; b.CompRatio < p.ratio || b.CompThresh > p.threshAbove {
 			t.Errorf("the %s low band compresses %g:1 from %g dB, which will not hold its bass boost",
 				v.set.Name, b.CompRatio, b.CompThresh)
+		}
+	}
+	if v.set.UserEQ != "" {
+		if ok, err := v.UserEQ(); !ok || err != nil {
+			t.Errorf("%s: UserEQ did not load: %v", v.set.Name, err)
 		}
 	}
 	if _, err := v.Chain(1024); err != nil {

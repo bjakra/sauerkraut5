@@ -35,38 +35,40 @@ func firstRunButtons(v firstRunView) []frButton {
 		return nil
 	}
 	switch v.step {
+	case frLanguage:
+		return []frButton{frClockButton(v.clock24), {tr("firstrun_next"), "next"}}
 	case frWifi:
 		if v.wifi.Connected {
-			return []frButton{{"Change", "wifi"}, {"Next", "next"}}
+			return []frButton{{tr("firstrun_change"), "wifi"}, {tr("firstrun_next"), "next"}}
 		}
-		return []frButton{{"Not now", "next"}, {"Choose Wi-Fi", "wifi"}}
+		return []frButton{{tr("firstrun_not_now"), "next"}, {tr("firstrun_choose_wifi"), "wifi"}}
 	case frZone:
-		return []frButton{{"Change", "zone"}, {"Next", "next"}}
+		return []frButton{{tr("firstrun_change"), "zone"}, {tr("firstrun_next"), "next"}}
 	case frName:
 		if v.renaming {
 			return nil
 		}
-		return []frButton{{"Change name", "rename"}, {"Next", "next"}}
+		return []frButton{{tr("firstrun_change_name"), "rename"}, {tr("firstrun_next"), "next"}}
 	case frHome:
 		switch {
 		case v.home:
-			return []frButton{{"Next", "next"}}
+			return []frButton{{tr("firstrun_next"), "next"}}
 		case !v.adopt.IsZero() || v.unkeyed:
-			return []frButton{{"Skip for now", "next"}}
+			return []frButton{{tr("firstrun_skip_for_now"), "next"}}
 		case v.showKey || v.wifi.Address == "":
 			if v.wifi.Address == "" {
-				return []frButton{{"Use it on its own", "next"}}
+				return []frButton{{tr("firstrun_use_it_on_its_own"), "next"}}
 			}
-			return []frButton{{"On its own", "next"}, {"Add it instead", "adopt"}}
+			return []frButton{{tr("firstrun_on_its_own"), "next"}, {tr("firstrun_add_it_instead"), "adopt"}}
 		}
-		return []frButton{{"On its own", "next"}, {"Type the key", "key"}, {"Add it", "adopt"}}
+		return []frButton{{tr("firstrun_on_its_own"), "next"}, {tr("firstrun_type_the_key"), "key"}, {tr("firstrun_add_it"), "adopt"}}
 	case frUpdates:
 		if v.auto {
-			return []frButton{{"Leave them off", "auto"}, {"Next", "next"}}
+			return []frButton{{tr("firstrun_leave_them_off"), "auto"}, {tr("firstrun_next"), "next"}}
 		}
-		return []frButton{{"Turn them on", "auto"}, {"Next", "next"}}
+		return []frButton{{tr("firstrun_turn_them_on"), "auto"}, {tr("firstrun_next"), "next"}}
 	case frSound:
-		return []frButton{{"Play again", "again"}, {"Yes", "next"}}
+		return []frButton{{tr("firstrun_play_again"), "again"}, {tr("firstrun_yes"), "next"}}
 	}
 	return nil
 }
@@ -89,6 +91,18 @@ func (d *Display) firstRunTap(x, y int) {
 		d.firstRunKey(d.r.keyAt(x, y, v.symbols))
 		return
 	}
+	if v.step == frLanguage {
+		for i, b := range d.r.frLangRects() {
+			if image.Pt(x, y).In(b) {
+				// The language already lit is left as it is: a tap to confirm keeps Match all, and the
+				// clock chosen.
+				if frLangs[i].Code != v.lang {
+					d.firstRunLanguage(frLangs[i].Code)
+				}
+				return
+			}
+		}
+	}
 	if v.step == frName && !v.home && !v.renaming {
 		for i, b := range d.r.frRoomRects() {
 			if image.Pt(x, y).In(b) {
@@ -96,6 +110,10 @@ func (d *Display) firstRunTap(x, y int) {
 				return
 			}
 		}
+	}
+	if frShowsBack(v) && image.Pt(x, y).In(d.r.frBackRect().Inset(-d.r.s(12))) {
+		d.firstRunBack(v.step)
+		return
 	}
 	buttons := firstRunButtons(v)
 	for i, b := range d.r.frButtonRects(buttons) {
@@ -131,6 +149,10 @@ func (d *Display) firstRunType(what, now string) {
 func (d *Display) firstRunKey(k string) {
 	d.mu.Lock()
 	fr := &d.firstRun
+	if fr.typing == "" {
+		d.mu.Unlock()
+		return
+	}
 	what, text := fr.typing, fr.text
 	if k != "" {
 		fr.typeErr = ""
@@ -172,11 +194,11 @@ func (d *Display) firstRunKey(k string) {
 func (d *Display) firstRunSave(what, text string) {
 	if what == "room" {
 		if text == "" {
-			d.firstRunTypeError("Type a room, or Cancel")
+			d.firstRunTypeError(tr("firstrun_type_a_room"))
 			return
 		}
 		if err := firstrun.SetArea(text); err != nil {
-			d.firstRunTypeError("Could not save the room")
+			d.firstRunTypeError(tr("firstrun_room_not_saved"))
 			return
 		}
 		d.mu.Lock()
@@ -188,6 +210,12 @@ func (d *Display) firstRunSave(what, text string) {
 		d.mu.Lock()
 		d.firstRun.typing, d.firstRun.text = "", ""
 		d.mu.Unlock()
+		return
+	}
+	if text == "" {
+		// The one refusal this keyboard can bring about (it types one line, within the limit), in the
+		// screen's words; the setup page's others stay its own.
+		d.firstRunTypeError(tr("firstrun_needs_a_name"))
 		return
 	}
 	if msg := firstrun.Rename(text); msg != "" {
@@ -211,6 +239,8 @@ func (d *Display) firstRunDo(step, act string) {
 	switch act {
 	case "next":
 		d.firstRunGo(stepAfter(step))
+	case "clock":
+		d.firstRunClock()
 	case "wifi":
 		d.openWifi()
 	case "zone":
@@ -245,4 +275,24 @@ func (d *Display) firstRunDo(step, act string) {
 	case "again":
 		go firstrun.Chime()
 	}
+}
+
+// firstRunLanguage makes lang the screen's language, and its usual clock; the rest of first run is in
+// its words from the next frame.
+func (d *Display) firstRunLanguage(lang string) {
+	if err := firstrun.SetLanguage(lang); err != nil {
+		slog.Warn("saving the screen language failed", "err", err)
+	}
+	setScreenLang(d.lang, config.Get().Screen.Language)
+	setClockFormat(d.clock, config.Get().Screen.Clock24, config.Get().Screen.NoAMPM)
+	d.wake()
+}
+
+// firstRunClock turns the clock between 12 and 24 hours.
+func (d *Display) firstRunClock() {
+	if err := firstrun.SetClock24(!config.Get().Screen.Clock24); err != nil {
+		slog.Warn("saving the clock format failed", "err", err)
+	}
+	setClockFormat(d.clock, config.Get().Screen.Clock24, config.Get().Screen.NoAMPM)
+	d.wake()
 }

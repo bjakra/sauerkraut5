@@ -26,7 +26,9 @@ On TECHO5's kernel:
 - the four microphones and the speaker, with Amazon's own tuning for the amp;
 - Bluetooth audio with phones;
 - the light sensor;
-- Wi-Fi.
+- Wi-Fi;
+- the mute button, and a microphone mute from Home Assistant or the screen that can be lifted again
+  (see [The microphone mute](#the-microphone-mute)).
 
 Known limits:
 
@@ -43,8 +45,9 @@ Known limits:
   [Credits](#credits)), from the XDA thread [[UNLOCK][ROOT][TWRP][UNBRICK] Amazon Echo Show 8 2nd Gen - 2021 (athena)](https://xdaforums.com/t/unlock-root-twrp-unbrick-amazon-echo-show-8-2nd-gen-2021-athena.4804958/). It was tested on Fire OS 7080 (PS7574.1.7080N). The unlock also works on 7082, whose speaker tunings are the same as 7080's ([#263](https://github.com/HuskerMinion/techo5/issues/263)), so the installer takes it too; a full install on 7082 hasn't been reported yet. If your unit is on a version the installer doesn't know, see [A Fire OS version the installer doesn't know](#a-fire-os-version-the-installer-doesnt-know). The
   unlock can take several tries; that's normal. When it's done, the unit has TWRP in `recovery`.
 - **Never write `tee1`, `lk` or the preloader.** That is where the unlock lives, and writing any of
-  them bricks the unit. The installer only ever writes `system` and `boot`, and checks each by name
-  right before it writes.
+  them bricks the unit. The installer writes `system` and `boot`, checking each by name right
+  before it writes, and one thing more: the TECHO5 boot logo into `lk`'s 6 KB logo slot (step 7
+  below), only over the exact `lk` it was made for. Don't write `lk` yourself.
 - The unit is in TWRP (hold Volume Up while it powers on) and `adb devices` lists it as `recovery`.
 - Python 3 and adb on the computer.
 - About 4 GB free for the backup: the installer saves every partition except `cache` and `userdata`
@@ -92,7 +95,13 @@ What it does, each step checked before the next:
    `backups/<serial>/home-assistant.key`), an SSH key (`--ssh-key`, which also turns SSH on) and a
    Wi-Fi network (`--wifi`; only the WPA key reaches the unit, never the passphrase). The network is
    added to the ones the unit has saved; a saved one with the same name is replaced.
-7. **First boot.** TWRP restarts the unit. The first boot grows the store to fill the partition (see
+7. **Boot logo.** The logo the bootloader shows at power-on becomes TECHO5's in place of Amazon's
+   (see [hardware.md](hardware.md), "The TECHO5 boot logo on each model"). Only the logo's 6105-byte
+   slot in `lk` is written, and only when `lk` is, byte for byte, the one the logo was made for and
+   matches the backup; it is then read back from the flash whole, and a wrong read back puts the
+   saved `lk` back at once, before anything restarts the unit. Any other `lk` keeps Amazon's logo.
+   `--amazon-logo` keeps it too.
+8. **First boot.** TWRP restarts the unit. The first boot grows the store to fill the partition (see
    below), then starts slot `a`. The installer watches the USB serial console for the daemon (up to
    five minutes; `--no-watch` skips this).
 
@@ -108,6 +117,16 @@ python3 tools/install-athena.py --for-someone-else
 ```
 
 It asks for no Wi-Fi network, name or key, and writes none. It also clears any name, key and saved network an earlier install left, so the new owner starts fresh. The Show's screen then shows its own setup, so it can be unplugged and given away as it is, and the new owner's Home Assistant can add it with nothing typed. Everything else (backups, image, first boot) is the same. It cannot be used with `--name`, `--wifi` or `--key-file`.
+
+### Letting Home Assistant add it
+
+Add `--let-home-assistant-add` to install a Show for yourself that Home Assistant adds with nothing typed:
+
+```
+python3 tools/install-athena.py --name "Kitchen" --let-home-assistant-add
+```
+
+Name, Wi-Fi and SSH key are written as usual, but no Home Assistant key: none is printed or kept in `backups/<serial>/`, and a key an earlier install left on the unit is removed. On its first start with a network the Show lets a Home Assistant add it for 30 minutes; choose Add under Discovered and Home Assistant sets the key. If nobody does in time, the setup page (Network, Let a Home Assistant add this device) opens another window. SSH, with `--ssh-key`, starts once Home Assistant has added the device: the device keeps SSH off while it has no key. Home Assistant sends the key it sets over your network unencrypted, as it does for ESPHome devices, so use it on a network you trust. Adding a device with nothing typed needs a recent Home Assistant (tested with 2026.9). It cannot be used with `--key-file` or `--for-someone-else`.
 
 ### Wi-Fi
 
@@ -125,6 +144,63 @@ you gave it. Add it and paste the key the installer printed (it's also in
 `backups/<serial>/home-assistant.key`). If it doesn't appear, add the ESPHome integration by hand
 with the unit's address and port 6053. The rest of the setup is as on the other Shows
 ([install.md](install.md), "Add it to Home Assistant").
+
+## The microphone mute
+
+On TECHO5's kernel the microphones can be muted two ways, as on a Home Assistant Voice PE:
+
+- **The mute button** sets the hardware latch and the red light comes on. Only the button lets it go
+  again: Home Assistant and the screen can't unmute it, and say so.
+- **Home Assistant** (the **Microphone mute** switch) and **the screen** (the microphone switch in
+  the settings sheet) switch the microphone chip's channels off, so the microphones hand on nothing
+  at all. They can switch them back on. The red light stays off for this mute, since it belongs to the
+  button's latch; the screen shows **MICROPHONE OFF** at the top instead, even with **Show Microphone
+  off** turned off (that switch only leaves the button's mute to the red light). It is kept over a
+  restart.
+
+> [!IMPORTANT]
+> **The button always wins.** If you press the mute button while Home Assistant or the screen has
+> muted the microphones, the latch goes on as well (red light). Press it again to let the latch go and
+> **both mutes come off**: the microphones are live again, and Home Assistant's switch goes off. The
+> screen shows a short card that the button also lifted the mute from Home Assistant or the screen.
+> So someone at the device can always get the microphones back with the button, and a mute set from
+> afar never holds against it.
+
+| What you do | Microphones | Red light | Home Assistant switch |
+|---|---|---|---|
+| Mute in Home Assistant or on the screen | off | off | on |
+| Unmute in Home Assistant or on the screen | live | off | off |
+| Press the button (nothing muted) | off | on | on |
+| Press the button again | live | off | off |
+| Mute in Home Assistant, then press the button | off | on | on |
+| ... and press the button again | **live** (both mutes lifted, card on the screen) | off | off |
+| Unmute in Home Assistant while the button holds the latch | stays off (only the button) | on | on |
+
+The **MICROPHONE OFF** pill at the top of the screen, with the **Show Microphone off** switch in
+Home Assistant:
+
+| Muted by | Red light | Show Microphone off **on** (the default) | Show Microphone off **off** |
+|---|---|---|---|
+| nothing | off | no pill | no pill |
+| the button only (the latch) | on | pill | no pill, the red light says it |
+| Home Assistant or the screen only | off | pill | pill (nothing else says it) |
+| the button and Home Assistant or the screen | on | pill | pill |
+
+| | |
+|---|---|
+| ![Muted from Home Assistant: "Microphone off" at the top, the red light off](screenshots/show8/mute-software.png) | ![The card after the button lifted a mute from Home Assistant](screenshots/show8/mute-lifted.png) |
+| **Muted from Home Assistant**: the pill says it, even with Show Microphone off turned off | **The button lifted it**: the card for 3 seconds, the microphones live |
+| ![Muted with the button, Show Microphone off on: the pill at the top](screenshots/show8/mute-button-pill.png) | ![Muted with the button, Show Microphone off off: no pill, the red light says it](screenshots/show8/mute-button-no-pill.png) |
+| **Muted with the button**, Show Microphone off on (the default) | **Muted with the button**, Show Microphone off off: the red light alone |
+
+The button's latch takes about a second to go on (the red light comes on then) but comes off at
+once. A second press while it is still going on is lost, so wait for the red light before pressing
+again.
+
+The software mute is as strong as the device's own software: it isn't a hardware interlock like the
+button's latch. For a mute nothing on the device can undo, use the button. The camera goes off with
+either mute: the button's latch cuts it in hardware, and with the software mute on the camera can't
+be started and a running camera view stops within a moment.
 
 ## Which screen
 
@@ -205,6 +281,12 @@ table. To add them, put the hashes in `KNOWN_AMP_TABLES` in `tools/install-athen
 letter. Only do that after checking the tables: the speaker-config 0 table must be the one Amazon's
 driver uses for 0 (table A), the other for 1. Please open an issue with the Fire OS version and the
 hashes so the next release knows them.
+
+A table that comes last in the kernel ends only where the entries stop looking like entries, and some
+kernels (one that a unit ran with LineageOS before TECHO5, [#535](https://github.com/HuskerMinion/techo5/issues/535))
+have a few entry-like words after it. The installer also tries each table with up to 8 trailing entries
+left off, and takes one only when the shortened table is a known tuning. It says how many it left off,
+and `--show-amp-tables` lists them.
 
 ## Stereo speakers
 
@@ -289,6 +371,9 @@ the rescue environment (USB serial and RNDIS at 172.16.42.1).
   anything else is refused before the other slot is emptied.
 - `slotctl status`, `slotctl rollback` (mark the running slot bad, boot the other next) and
   `slotctl switch a|b` work as on the other Shows.
+- Without SSH, **Roll back** in Home Assistant (the device's diagnostic entities) does what
+  `slotctl rollback` does, and **Other slot** beside it shows the release it goes back to. It refuses
+  unless that slot is `good`.
 
 ### Kernel updates
 
@@ -403,7 +488,8 @@ adb exec-in "dd of=/dev/block/mmcblk1p21 bs=1048576" < p21-system.img
 ```
 
 Restore both. Fire OS's `system` doesn't start on TECHO5's kernel. **Never write `tee1`, `lk` or
-the preloader**, even from a full backup.
+the preloader**, even from a full backup. The TECHO5 boot logo can stay: only its picture in `lk` differs,
+the rest of LK is unchanged.
 
 Fire OS replaces TWRP with Amazon's recovery the first time it starts. If you want TWRP back
 afterward, write `p7-recovery.img` from the same backup to `recovery` with mtkclient

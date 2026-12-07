@@ -12,7 +12,7 @@ import (
 )
 
 // What is played to the device, as Home Assistant sensors: where it comes from - AirPlay, Spotify, DLNA,
-// Music Assistant, a phone over Bluetooth or the device's own radio - the song's title, artist and album
+// Music Assistant (by the service it plays from, when that is known: ma_source.go), a phone over Bluetooth or the device's own radio - the song's title, artist and album
 // where it said them, and whether it is playing or paused. The device's media player cannot carry them,
 // as with the radio's (radio_sensors.go). Each is empty, and the state idle, while nothing of the kind
 // plays; a video has its own title.
@@ -33,11 +33,14 @@ var nothingPlaying = nowPlaying{state: nowStateIdle}
 // playingSnapshot is what the player, and the radio, say at one moment, as much of it as nowPlayingOf
 // and carried need.
 type playingSnapshot struct {
-	recvFrom, recvTitle, recvArtist, recvAlbum string
-	carried                                    bool
-	extTitle, extArtist, extAlbum              string
-	held                                       bool
-	heldTitle, heldArtist, heldAlbum           string
+	recvFrom, recvSource             string
+	recvTitle, recvArtist, recvAlbum string
+	carried                          bool
+	extTitle, extArtist, extAlbum    string
+	extLive                          bool
+	held                             bool
+	heldTitle, heldArtist, heldAlbum string
+	heldLive                         bool
 
 	// ownPlaying and ownPaused are this player's own track (Player.Playing); screenPlaying and
 	// screenPaused are the room's music as a screen shows it (Player.ScreenState).
@@ -50,6 +53,10 @@ type playingSnapshot struct {
 	// titled is this player's own track named by Home Assistant (media_title), as own.
 	titled bool
 	own    media.Title
+
+	// maService is the service the Music Assistant track carried or held here comes from, empty when it
+	// is not known (ma_source.go).
+	maService string
 }
 
 // nowPlayer is as much of media's Player as the sensors read.
@@ -57,7 +64,9 @@ type nowPlayer interface {
 	ReceivedTrack() (from, title, artist, album string)
 	Carried() bool
 	Track() (title, artist, album string)
+	TrackLive() bool
 	Held() (title, artist, album string, ok bool)
+	HeldLive() bool
 	Playing() (playing, paused bool)
 	ScreenState() (playing, paused bool)
 	OwnTitle() *media.Title
@@ -77,13 +86,26 @@ var takeSnapshot = func(f *Feature) playingSnapshot {
 func snapshotOf(p nowPlayer) playingSnapshot {
 	var s playingSnapshot
 	s.recvFrom, s.recvTitle, s.recvArtist, s.recvAlbum = p.ReceivedTrack()
+	if rs, ok := p.(interface{ ReceivedSource() string }); ok {
+		s.recvSource = rs.ReceivedSource()
+	}
 	s.carried = p.Carried()
 	s.extTitle, s.extArtist, s.extAlbum = p.Track()
+	s.extLive = p.TrackLive()
 	s.heldTitle, s.heldArtist, s.heldAlbum, s.held = p.Held()
+	s.heldLive = p.HeldLive()
 	s.ownPlaying, s.ownPaused = p.Playing()
 	s.screenPlaying, s.screenPaused = p.ScreenState()
 	if t := p.OwnTitle(); t != nil {
 		s.titled, s.own = true, *t
+	}
+	if s.carried || s.held {
+		// The carried track's title, or the held one's while Music Assistant names none.
+		title := s.extTitle
+		if title == "" {
+			title = s.heldTitle
+		}
+		s.maService = maSourceFor(title)
 	}
 	return s
 }
@@ -137,6 +159,15 @@ func titledSource(t media.Title, fallback string) string {
 	return fallback
 }
 
+// receivedSourceName is the display name for a receiver's track: what the sender named itself as (for
+// example techo5:source="Plex" over DLNA), else the receiver's own name.
+func receivedSourceName(s playingSnapshot) string {
+	if s.recvSource != "" {
+		return s.recvSource
+	}
+	return s.recvFrom
+}
+
 // bluetoothFrom is whether a received track's name is a phone's over Bluetooth (feature/btaudio).
 func bluetoothFrom(from string) bool { return strings.HasPrefix(from, media.BluetoothPrefix) }
 
@@ -146,18 +177,18 @@ func bluetoothFrom(from string) bool { return strings.HasPrefix(from, media.Blue
 // has let go of the speaker nothing drops the hold, so the held track is named again when that ends, as
 // on the page.
 //
-// This device's own track is named when Home Assistant named it (media_title), when it is a phone over Bluetooth (with a song only if the device
-// was told one; nothing reads one from a phone yet) or a station the radio sensors name, with what they
+// This device's own track is named when Home Assistant named it (media_title), when it is a phone over Bluetooth (with its song where the phone
+// names one over AVRCP) or a station the radio sensors name, with what they
 // say is on.
 func nowPlayingOf(s playingSnapshot) nowPlaying {
 	var n nowPlaying
 	switch whosePlaying(s, true) {
 	case playingReceived:
-		n = nowPlaying{source: s.recvFrom, title: s.recvTitle, artist: s.recvArtist, album: s.recvAlbum}
+		n = nowPlaying{source: receivedSourceName(s), title: s.recvTitle, artist: s.recvArtist, album: s.recvAlbum}
 	case playingCarried:
-		n = nowPlaying{source: "Music Assistant", title: s.extTitle, artist: s.extArtist, album: s.extAlbum}
+		n = nowPlaying{source: maSourceName(s.maService), title: s.extTitle, artist: s.extArtist, album: s.extAlbum}
 	case playingHeld:
-		n = nowPlaying{source: "Music Assistant", title: s.heldTitle, artist: s.heldArtist, album: s.heldAlbum}
+		n = nowPlaying{source: maSourceName(s.maService), title: s.heldTitle, artist: s.heldArtist, album: s.heldAlbum}
 	case playingOwn:
 		switch {
 		case s.titled:

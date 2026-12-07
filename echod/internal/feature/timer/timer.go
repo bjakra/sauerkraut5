@@ -71,6 +71,9 @@ type Timers struct {
 	// the one place a timer of its own can still be watched.
 	names *esphome.TextSensor
 
+	// next is the timer that ends soonest, as a countdown for a dashboard and for automations (next.go).
+	next next
+
 	// woke is how a new timer restarts the redraw, which stops while there is nothing counting down.
 	woke chan struct{}
 
@@ -89,15 +92,33 @@ type Timers struct {
 	// up. Kept so a save meanwhile writes them back rather than dropping them.
 	waiting []config.LocalTimer
 	stop    func()
-	rang    string // the name of what is ringing, for the screen
+	rang    string    // the name of what is ringing, for the screen
+	rangAt  time.Time // when it began, for alarms_list's ringing
 	shown   []led.Color
 
 	// Changed fires when a timer starts, changes, ends or rings, and when the ringing stops.
 	Changed hook.Hook[struct{}]
+
+	// Owned fires when a timer an add-on owns rings, when that ring is stopped, and when the timer is
+	// canceled by anything but the add-on itself: the add-on is told what became of its timer.
+	Owned hook.Hook[OwnedEvent]
+
+	// owners are the add-on timers ringing now, told when the ring is stopped (rungOut).
+	ringingOwned []OwnedEvent
+}
+
+// OwnedEvent is what became of a timer an add-on owns: State is "ringing", "stopped" or "canceled".
+// Name is the add-on's own name for it. Quiet is a timer that ran out in quiet hours: it made no sound,
+// and no ring follows to be stopped.
+type OwnedEvent struct {
+	Owner, ID, Name, State string
+	Quiet                  bool
 }
 
 // Countdown is a timer as the screen shows it. Local is one of the device's own, which the screen
-// may cancel; Home Assistant's are canceled where they were set.
+// may cancel; Home Assistant's are canceled where they were set. Silent is one of the device's own
+// started with timer_start_silent: it shows a wait an automation keeps, so the automation ends it, and
+// the screen and the assistant leave it alone the way they leave Home Assistant's.
 type Countdown struct {
 	ID     string
 	Name   string
@@ -105,6 +126,11 @@ type Countdown struct {
 	Total  time.Duration
 	Active bool
 	Local  bool
+	Silent bool
+	// Owner is the add-on that set it, if one did; it is the device's own timer all the same. Name then
+	// says whose it is ("Meals: rice"), and OwnName is the add-on's own name for it ("rice").
+	Owner   string
+	OwnName string
 }
 
 // List is every timer, soonest running first and paused ones after.
@@ -112,7 +138,8 @@ func (t *Timers) List(now time.Time) []Countdown {
 	t.mu.Lock()
 	out := make([]Countdown, 0, len(t.held))
 	for id, c := range t.held {
-		out = append(out, Countdown{ID: id, Name: c.name, Left: c.remaining(now), Total: c.total, Active: c.active, Local: c.local})
+		out = append(out, Countdown{ID: id, Name: c.name, Left: c.remaining(now), Total: c.total, Active: c.active,
+			Local: c.local, Silent: c.silent, Owner: c.owner, OwnName: c.ownName})
 	}
 	t.mu.Unlock()
 	slices.SortFunc(out, func(a, b Countdown) int {
@@ -134,6 +161,20 @@ func (t *Timers) RingingName() (string, bool) {
 	return t.rang, t.stop != nil
 }
 
+// Rung is a timer ringing now: its name, and when it began to ring.
+type Rung struct {
+	Name  string
+	Since time.Time
+}
+
+// RingingNow is the timer ringing now, if one is. It is what alarms_list answers as its ringing when no
+// alarm is (#736): a ringing timer has left the list of timers, so nothing else there would say so.
+func (t *Timers) RingingNow() (Rung, bool) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return Rung{Name: t.rang, Since: t.rangAt}, t.stop != nil
+}
+
 // timer is one of them. left is what was last known and at is when that was true, so a running timer
 // is left minus however long ago that was.
 type timer struct {
@@ -152,6 +193,10 @@ type timer struct {
 	// the ring's, countdownColor when it is unset.
 	silent bool
 	color  led.Color
+
+	// owner is the add-on that set it (StartOwned), which alone lists and cancels it through the API,
+	// and ownName its name for it; name carries the add-on's name before it, for whoever sees it.
+	owner, ownName string
 }
 
 // due is when this timer runs out, as well as the device can tell: from when it was started and how long
@@ -186,6 +231,7 @@ func build() *Timers {
 				Category: esphome.CategoryDiagnostic,
 			},
 		},
+		next: newNext(),
 		woke: make(chan struct{}, 1),
 		held: map[string]*timer{},
 	}
@@ -197,7 +243,9 @@ func build() *Timers {
 
 func (t *Timers) Name() string { return "timers" }
 
-func (t *Timers) Entities() []esphome.Entity { return []esphome.Entity{t.names} }
+func (t *Timers) Entities() []esphome.Entity {
+	return []esphome.Entity{t.names, t.next.ends, t.next.label}
+}
 
 // Actions let Home Assistant set and cancel the device's own timers, which run and ring here with Home
 // Assistant away. Its own timers, set by voice through Assist, are canceled the same way they were set.
@@ -332,7 +380,10 @@ const localPrefix = "local:"
 func localList(held map[string]*timer, now time.Time) []config.LocalTimer {
 	var out []config.LocalTimer
 	for id, c := range held {
-		if !c.local || c.silent {
+		// An add-on's timer is not written down: it belongs to a program that is running, and setting
+		// one must cost the flash nothing, however often an add-on does it. One that outlives a restart
+		// of the daemon is set again by the add-on, which is told nothing is left (timer.list).
+		if !c.local || c.silent || c.owner != "" {
 			continue
 		}
 		saved := config.LocalTimer{ID: id, Name: c.name, Total: c.total}
@@ -456,6 +507,66 @@ func (t *Timers) StartSilent(name string, d time.Duration, c led.Color) string {
 	return t.start(&timer{name: name, total: d, silent: true, color: c}, d)
 }
 
+// StartOwned is Start for an add-on (feature/addonapi): the same timer, which the add-on alone lists and
+// cancels through the API, and which goes when the add-on is removed. It is shown as the add-on's,
+// "label: name" (label alone for one with no name), so nobody takes it for a timer they set. It is
+// not saved, and rings silently in quiet hours (end).
+func (t *Timers) StartOwned(owner, label, name string, d time.Duration) string {
+	shown := label
+	if name != "" {
+		shown = label + ": " + name
+	}
+	return t.start(&timer{name: shown, ownName: name, total: d, owner: owner}, d)
+}
+
+// OwnedBy is the timers an add-on owns, soonest first.
+func (t *Timers) OwnedBy(owner string, now time.Time) []Countdown {
+	var out []Countdown
+	for _, c := range t.List(now) {
+		if owner != "" && c.Owner == owner {
+			out = append(out, c)
+		}
+	}
+	return out
+}
+
+// CancelOwned cancels one of an add-on's timers, and is false for one that is not its own. The add-on
+// asked, so it is not told.
+func (t *Timers) CancelOwned(owner, id string) bool {
+	t.mu.Lock()
+	c, ok := t.held[id]
+	mine := ok && owner != "" && c.owner == owner
+	t.mu.Unlock()
+	return mine && t.cancel(id, false)
+}
+
+// CancelAllOwned cancels every timer an add-on owns, for one being removed, and stops its ring if its
+// timer is ringing: nothing of an add-on that is gone keeps going.
+func (t *Timers) CancelAllOwned(owner string) int {
+	n := 0
+	for _, c := range t.OwnedBy(owner, time.Now()) {
+		if t.cancel(c.ID, false) {
+			n++
+		}
+	}
+	t.mu.Lock()
+	var mine, others bool
+	for _, e := range t.ringingOwned {
+		if e.Owner == owner {
+			mine = true
+		} else {
+			others = true
+		}
+	}
+	stop := t.stop
+	t.mu.Unlock()
+	// A ring of its timer alone is stopped; one it shares with another timer goes on for that one.
+	if mine && !others && stop != nil {
+		stop()
+	}
+	return n
+}
+
 func (t *Timers) start(c *timer, d time.Duration) string {
 	if d <= 0 {
 		return ""
@@ -468,10 +579,16 @@ func (t *Timers) start(c *timer, d time.Duration) string {
 	saved := t.saved(now)
 	t.mu.Unlock()
 
-	if !c.silent {
+	if !c.silent && c.owner == "" {
 		saveLocal(saved)
 	}
-	slog.Info("timer set here", "name", c.name, "for", d, "silent", c.silent)
+	// An add-on's are not logged at Info: it may set them as often as its limit lets it, and the log is
+	// on the flash.
+	if c.owner != "" {
+		slog.Debug("timer set by an add-on", "owner", c.owner, "for", d)
+	} else {
+		slog.Info("timer set here", "name", c.name, "for", d, "silent", c.silent)
+	}
 
 	select {
 	case t.woke <- struct{}{}:
@@ -485,19 +602,27 @@ func (t *Timers) start(c *timer, d time.Duration) string {
 
 // Cancel drops one of the device's own timers. Home Assistant's are left alone: they are canceled
 // where they were set, and it would tell us about that itself.
-func (t *Timers) Cancel(id string) bool {
+func (t *Timers) Cancel(id string) bool { return t.cancel(id, true) }
+
+// cancel drops one of the device's own timers; tell says whether an add-on that owns it is told.
+func (t *Timers) cancel(id string, tell bool) bool {
 	if !strings.HasPrefix(id, localPrefix) {
 		return false
 	}
 	t.mu.Lock()
-	_, had := t.held[id]
+	c, had := t.held[id]
 	delete(t.held, id)
 	saved := t.saved(time.Now())
 	t.mu.Unlock()
 	if !had {
 		return false
 	}
-	saveLocal(saved)
+	if tell && c.owner != "" {
+		t.Owned.Emit(OwnedEvent{Owner: c.owner, ID: id, Name: c.ownName, State: "canceled"})
+	}
+	if c.owner == "" {
+		saveLocal(saved)
+	}
 	t.show()
 	t.publish()
 	t.Changed.Emit(struct{}{})
@@ -547,7 +672,7 @@ func (t *Timers) end(ids []string, now time.Time) {
 			t.mu.Unlock()
 			continue
 		}
-		name, due, local, silent := c.name, c.due(), c.local, c.silent
+		name, due, local, silent, owner, ownName := c.name, c.due(), c.local, c.silent, c.owner, c.ownName
 		dropped := !local && (!c.active || now.Before(due))
 		delete(t.held, id)
 		t.pruneEnded(now)
@@ -563,6 +688,19 @@ func (t *Timers) end(ids []string, now time.Time) {
 		switch {
 		case silent:
 			slog.Info("a silent timer ran out", "name", name)
+		case local && owner != "" && quiet():
+			// An add-on's timer in quiet hours makes no sound: nobody asked for it at this hour the way
+			// they set an alarm, and an add-on is not let make noise then by any other way. It is told.
+			slog.Debug("an add-on's timer ran out in quiet hours, silently", "owner", owner)
+			t.Owned.Emit(OwnedEvent{Owner: owner, ID: id, Name: ownName, State: "ringing", Quiet: true})
+		case local && owner != "":
+			slog.Debug("an add-on's timer finished", "owner", owner)
+			e := OwnedEvent{Owner: owner, ID: id, Name: ownName, State: "ringing"}
+			t.mu.Lock()
+			t.ringingOwned = append(t.ringingOwned, e)
+			t.mu.Unlock()
+			t.Owned.Emit(e)
+			t.startRinging(cmp.Or(name, "Timer"))
 		case local:
 			saveLocal(saved)
 			slog.Info("timer finished here", "name", name)
@@ -600,9 +738,13 @@ func (t *Timers) Event(e esphome.TimerEvent) {
 	t.Changed.Emit(struct{}{})
 }
 
-// publish names what is counting down, soonest first. It follows the table rather than the clock, so
-// it does not send Home Assistant anything four times a second.
-func (t *Timers) publish() { t.names.Set(t.describe(time.Now())) }
+// publish names what is counting down, soonest first, and which timer is next. It follows the table
+// rather than the clock, so it does not send Home Assistant anything four times a second.
+func (t *Timers) publish() {
+	now := time.Now()
+	t.names.Set(t.describe(now))
+	t.publishNext(now)
+}
 
 // describe is what Home Assistant is told is counting down: each timer by name and what is left of it,
 // soonest first. A name on its own does not say whether it is the timer somebody is waiting on, and a
@@ -642,6 +784,9 @@ func (t *Timers) describe(now time.Time) string {
 	}
 	return strings.Join(said, ", ")
 }
+
+// quiet is whether it is quiet hours; a variable for the tests.
+var quiet = config.Quiet
 
 // clockText is a time of day as this device writes one, following the screen's twelve or twenty-four hour
 // setting, so that a timer read in Home Assistant is written the way the panel would write it.
@@ -796,15 +941,21 @@ func (t *Timers) startRinging(name string) {
 		ring.Again()
 		return
 	}
-	t.rang = name
+	t.rang, t.rangAt = name, time.Now()
 	t.stop = ring.Start("timer", name, speaker.TimerSound(), t.rungOut)
 }
 
 // rungOut is the bell telling the timers their ring is over, however that came about.
 func (t *Timers) rungOut() {
 	t.mu.Lock()
-	t.stop, t.rang = nil, ""
+	t.stop, t.rang, t.rangAt = nil, "", time.Time{}
+	owned := t.ringingOwned
+	t.ringingOwned = nil
 	t.mu.Unlock()
+	for _, e := range owned {
+		e.State = "stopped"
+		t.Owned.Emit(e)
+	}
 	t.show()
 	t.Changed.Emit(struct{}{})
 }

@@ -104,6 +104,9 @@ func artTimeFor(now, rise, set time.Time, ok bool) artTime {
 // minute, and a frame of it costs more (the clock over it is drawn again each time).
 const artFxFrame = 125 * time.Millisecond
 
+// artStep is how often the clouds in the weather art move on, and with them the picture under the page.
+const artStep = 10 * time.Second
+
 // artKey is one landscape: the weather, the part of the day, the panel, and whose mountains.
 type artKey struct {
 	cond artCond
@@ -111,6 +114,14 @@ type artKey struct {
 	w, h int
 	seed uint64
 }
+
+// cloudSlowest and cloudFastest are how fast the clouds drift, in pixels a second. The art is drawn
+// again once a second, so a cloud faster than a pixel a second hopped: two to six pixels at a time,
+// which read as a stutter rather than a drift. At most a pixel a second, they creep across instead.
+const (
+	cloudSlowest = 0.45
+	cloudFastest = 1.0
+)
 
 // artCloud is one cloud: its soft shape, where it started, and how fast it drifts.
 type artCloud struct {
@@ -184,7 +195,9 @@ func artFrame(now time.Time, cond string, rise, set time.Time, sunOK bool, m art
 	if a.land == nil || a.land.base.Rect.Dx() != w || a.land.base.Rect.Dy() != h {
 		return nil
 	}
-	sec := now.Unix()
+	// The clouds step every artStep, not every second: a frame of the art is the whole picture under
+	// the page, and a new one each second had a Skylight draw all 1920x1080 of it each second, all day.
+	sec := now.Unix() - now.Unix()%int64(artStep/time.Second)
 	if a.frame != nil && a.frameAt == sec {
 		return a.frame
 	}
@@ -390,7 +403,7 @@ func paintLandscape(k artKey) *artLand {
 		}
 		clouds = append(clouds, artCloud{
 			mask: cloudShape(scale), x: rng.Float64() * w, y: h*(0.08+rng.Float64()*0.27) - scale,
-			speed: unit * (0.002 + rng.Float64()*0.003), col: col, alpha: alpha,
+			speed: cloudSlowest + rng.Float64()*(cloudFastest-cloudSlowest), col: col, alpha: alpha,
 		})
 	}
 	return &artLand{key: k, base: img, clouds: clouds, skyline: skyline}
@@ -636,7 +649,12 @@ func sceneArt(now time.Time, w, h int) (*image.RGBA, skyFx) {
 	}
 	cond := weatherNow(hm.Weather(), hm.Forecast(), now)
 	rise, set, ok := hm.SunTimes(now)
-	return artFrame(now, cond, rise, set, ok, moonNow(now), w, h), skyNow(cond)
+	fx := skyNow(cond)
+	if fx.calm() {
+		// Weather art draws its own sun, moon, stars and drifting clouds; only active weather overlays it.
+		fx = fxNone
+	}
+	return artFrame(now, cond, rise, set, ok, moonNow(now), w, h), fx
 }
 
 // artVersion says whether img is the weather art's frame, and which one: it changes once a second at

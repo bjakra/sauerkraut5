@@ -96,12 +96,12 @@ docker run --rm --platform linux/amd64 -v "$STAGE:/stage" docker.io/amd64/alpine
 	[ "$(cat $R/etc/apk/arch)" = armv7 ] || { echo "the base is for $(cat $R/etc/apk/arch), not armv7" >&2; exit 1; }
 	# Nothing of Amazon and the chip makers goes out with an image: a unit mounts its own.
 	[ -z "$(ls -A $R/vendor 2>/dev/null)" ] || { echo "the base carries a vendor tree: a development image, not one to build on" >&2; exit 1; }
-	[ ! -e $R/usr/local/bin/techo5-gpu ] || { echo "the base already has a GPU helper" >&2; exit 1; }
 	install -m 755 /stage/techo5 $R/usr/local/bin/techo5
 	install -m 755 /stage/techo5-gpu $R/usr/local/bin/techo5-gpu
 	# What Mesa links to, as mkrootfs.sh adds it; all but libdrm are in a release already. No package
 	# script is run (there is no emulation here to run one with), and none of these has any.
 	apk --root $R --arch armv7 --no-cache --no-scripts add libdrm expat zlib zstd-libs libstdc++ libgcc
+	rm -f $R/usr/lib/libgallium-*.so
 	tar --numeric-owner -xzf /stage/mesa.tar.gz -C $R
 	mkdir -p $R/usr/share/licenses/mesa
 	cp -r /stage/licenses/mesa/. $R/usr/share/licenses/mesa/

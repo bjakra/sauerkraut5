@@ -1,6 +1,8 @@
 package wake
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"log/slog"
 	"os"
@@ -57,6 +59,14 @@ type Model struct {
 	// Uploaded is whether it was sent from the setup page (own.go), which is what lets the page
 	// remove it and keeps a cache purge from deleting what cannot be downloaded again.
 	Uploaded bool
+
+	// FromHomeAssistant is whether it came from Home Assistant's custom_wake_words (Adopt), which is
+	// nearly always somebody's own trained model and so runs on the exact front end, like an upload.
+	FromHomeAssistant bool
+
+	// Retired is whether this file is an earlier image's word that is no longer offered for new choices
+	// (image.go): kept only while the device already has it chosen.
+	Retired bool
 }
 
 // manifest is the JSON that ships beside a model, as Home Assistant serves it from
@@ -77,6 +87,10 @@ type manifest struct {
 	// Uploaded marks a manifest the setup page wrote for a model sent from it. It is ours, not part
 	// of the format, and is never taken from a manifest that arrived from elsewhere (Adopt).
 	Uploaded bool `json:"techo5_uploaded,omitempty"`
+
+	// FromHomeAssistant marks a manifest Adopt wrote for a model Home Assistant offered. Ours too, and
+	// likewise never taken from the config Home Assistant serves.
+	FromHomeAssistant bool `json:"techo5_home_assistant,omitempty"`
 }
 
 // Installed lists the models in dir, one per .tflite, reading a sidecar JSON of the same name when
@@ -105,17 +119,20 @@ func Installed(dir string) ([]Model, error) {
 	return out, nil
 }
 
-// kindOf asks the model which engine runs it. An openWakeWord classifier takes a window of
-// embeddings, [1, frames, 96]; anything else is treated as microWakeWord, which is the safe default
-// because that engine reports a load failure while a wrong guess the other way would score noise.
-func kindOf(path string) Kind {
+// kindAndHash asks the model which engine runs it, and hashes its bytes in the same read. An
+// openWakeWord classifier takes a window of embeddings, [1, frames, 96]; anything else is treated as
+// microWakeWord, which is the safe default because that engine reports a load failure while a wrong
+// guess the other way would score noise.
+func kindAndHash(path string) (Kind, string) {
 	raw, err := os.ReadFile(path)
 	if err != nil {
-		return KindMicroWakeWord
+		return KindMicroWakeWord, ""
 	}
+	sum := sha256.Sum256(raw)
+	hash := hex.EncodeToString(sum[:])
 	m, err := tflite.Parse(raw)
 	if err != nil {
-		return KindMicroWakeWord
+		return KindMicroWakeWord, hash
 	}
 
 	// Parse proves the file can be read, not that it says anything sensible: a model with no subgraph,
@@ -123,27 +140,34 @@ func kindOf(path string) Kind {
 	// range here. A file that cannot answer the question is the same as one that answers "not
 	// openWakeWord" — the engine that loads it reports the failure properly a moment later.
 	if len(m.Subgraphs) == 0 {
-		return KindMicroWakeWord
+		return KindMicroWakeWord, hash
 	}
 	g := m.Subgraphs[0]
 	if len(g.Inputs) == 0 || g.Inputs[0] < 0 || g.Inputs[0] >= len(g.Tensors) {
-		return KindMicroWakeWord
+		return KindMicroWakeWord, hash
 	}
 	shape := g.Tensors[g.Inputs[0]].Shape
 	if len(shape) == 3 && shape[2] == oww.EmbeddingDims {
-		return KindOpenWakeWord
+		return KindOpenWakeWord, hash
 	}
-	return KindMicroWakeWord
+	return KindMicroWakeWord, hash
+}
+
+func kindOf(path string) Kind {
+	k, _ := kindAndHash(path)
+	return k
 }
 
 func load(dir, id string) Model {
 	path := filepath.Join(dir, id+".tflite")
+	kind, hash := kindAndHash(path)
 	m := Model{
 		ID:        id,
 		Phrase:    phrase(id),
 		Languages: []string{"en"},
-		Kind:      kindOf(path),
+		Kind:      kind,
 		Path:      path,
+		Retired:   isRetired(hash),
 		Config: microwakeword.Config{
 			SlidingWindowSize: WindowSize,
 			FeaturesStepMs:    FeatureStep,
@@ -162,6 +186,7 @@ func load(dir, id string) Model {
 	}
 
 	m.Uploaded = man.Uploaded
+	m.FromHomeAssistant = man.FromHomeAssistant
 	if man.WakeWord != "" {
 		m.Phrase = man.WakeWord
 	}
@@ -178,10 +203,14 @@ func load(dir, id string) Model {
 			slog.Error("a wake word's manifest names a file outside the model directory; ignoring it",
 				"id", id, "model", man.Model)
 		} else {
+			if named != m.Path {
+				m.Kind, hash = kindAndHash(named)
+			}
 			m.Path = named
 			m.Config.ModelPath = m.Path
 		}
 	}
+	m.Retired = !m.Uploaded && !m.FromHomeAssistant && isRetired(hash)
 
 	// Window and step describe the model. probability_cutoff is deliberately ignored: the
 	// threshold is the user's, set from Home Assistant.

@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"slices"
 	"strconv"
+	"strings"
 
 	"github.com/HuskerMinion/techo5/echod/internal/config"
 	"github.com/HuskerMinion/techo5/echod/internal/feature/dlna"
@@ -23,18 +24,19 @@ func streamingSection(w http.ResponseWriter, token string) {
 		}
 		return ""
 	}
-	legend := "Play to this device"
-	fmt.Fprintf(w, `<fieldset><legend>%s</legend><form method="post" action="/setup/save">`, legend)
-	hidden(w, token, "streaming", "sound")
-	fmt.Fprint(w, `<p class="note" style="margin-top:0">Play to this device from other apps. It shows up under its
-	  own name, on the same network.</p>`)
+	sectionOpen(w, "streaming", tr("web_streaming_title"), streamingSummary(c, streaming.Here)...)
+	fmt.Fprint(w, `<form method="post" action="/setup/save">`)
+	hidden(w, token, "streaming")
+	fmt.Fprintf(w, `<p class="note" style="margin-top:0">%s</p>`, tr("web_streaming_intro"))
 	if streaming.Here {
 		fmt.Fprintf(w, `
-	 <p><label><input type="checkbox" name="airplay" value="yes" style="width:auto"%s> AirPlay: from an iPhone, iPad or Mac</label></p>
-	 <p><label><input type="checkbox" name="spotify" value="yes" style="width:auto"%s> Spotify Connect: from the Spotify app (needs Spotify Premium)</label></p>`,
-			checked(c.AirPlay), checked(c.Spotify))
-		fmt.Fprint(w, `
-	 <p><label for="spotifybitrate">Spotify Connect quality</label><select id="spotifybitrate" name="spotifybitrate">`)
+	 <p><label><input type="checkbox" name="airplay" value="yes" style="width:auto"%s> %s</label></p>
+	 <p><label><input type="checkbox" name="spotify" value="yes" style="width:auto"%s> %s</label></p>`,
+			checked(c.AirPlay), tr("web_streaming_airplay"), checked(c.Spotify), tr("web_streaming_spotify"))
+		// Quality and Normalize do nothing without Spotify Connect: the page leaves them out while its
+		// box is not ticked (.spotifyonly, tabs.go).
+		fmt.Fprintf(w, `
+	 <div class="spotifyonly"><p><label for="spotifybitrate">%s</label><select id="spotifybitrate" name="spotifybitrate">`, tr("web_streaming_spotify_quality"))
 		for _, b := range []int{96, 160, 320} {
 			sel := ""
 			if b == c.SpotifyKbps() {
@@ -43,44 +45,57 @@ func streamingSection(w http.ResponseWriter, token string) {
 			fmt.Fprintf(w, `<option value="%d"%s>%s</option>`, b, sel, spotifyQuality(b))
 		}
 		fmt.Fprintf(w, `</select></p>
-	 <p><label><input type="checkbox" name="spotifynormalize" value="yes" style="width:auto"%s> Spotify Connect evens
-	  out the volume between songs</label></p>
-	 <p class="note">As the Spotify app's own Normalize volume: quiet and loud songs play at about the same loudness,
-	  and an album played in order keeps its own. Changing either starts Spotify Connect again for a moment.</p>`,
-			checked(c.SpotifyNormalize))
+	 <p><label><input type="checkbox" name="spotifynormalize" value="yes" style="width:auto"%s> %s</label></p>
+	 <p class="note">%s</p></div>`,
+			checked(c.SpotifyNormalize), tr("web_streaming_spotify_normalize"), tr("web_streaming_spotify_normalize_note"))
 		if streaming.Has2() {
 			fmt.Fprintf(w, `
-	 <p><label><input type="checkbox" name="airplay2" value="yes" style="width:auto"%s> AirPlay 2: group it with
-	  other AirPlay 2 speakers; off keeps classic AirPlay, which plays on its own</label></p>`, checked(!c.AirPlayClassic))
+	 <p><label><input type="checkbox" name="airplay2" value="yes" style="width:auto"%s> %s</label></p>`, checked(!c.AirPlayClassic), tr("web_streaming_airplay2"))
 		}
 		fmt.Fprintf(w, `
-	 <p><label><input type="checkbox" name="airplayvolume" value="yes" style="width:auto"%s> AirPlay sets the volume</label></p>
-	 <p class="note">On, the volume slider on an iPhone, iPad or Mac playing to this device moves this device's
-	  volume, the one Home Assistant shows, and nothing is scaled twice. The slider does not follow the device's
-	  volume buttons or Home Assistant: it stays where the phone left it. Off, as it comes, the slider only makes
-	  the stream quieter and this device keeps its own volume. Changing it restarts AirPlay for a moment.</p>`, checked(c.AirPlaySetsVolume))
+	 <p><label><input type="checkbox" name="airplayvolume" value="yes" style="width:auto"%s> %s</label></p>
+	 <p class="note">%s</p>`, checked(c.AirPlaySetsVolume), tr("web_streaming_airplay_volume"), tr("web_streaming_airplay_volume_note"))
 	}
 	fmt.Fprintf(w, `
-	 <p><label><input type="checkbox" name="dlna" value="yes" style="width:auto"%s> DLNA: from music apps and servers
-	  (BubbleUPnP, Jellyfin, Plex, a NAS); MP3, FLAC and WAV</label></p>
-	 <p class="note">Anyone on the same network can play to it while one is on, as with any speaker of that kind.`, checked(c.DLNA))
+	 <p><label><input type="checkbox" name="dlna" value="yes" style="width:auto"%s> %s</label></p>
+	 <p class="note">%s`, checked(c.DLNA), tr("web_streaming_dlna"), tr("web_streaming_anyone_can_play"))
 	if streaming.Here {
-		fmt.Fprint(w, ` Spotify Connect keeps the login a phone hands it until Spotify Connect is turned off.`)
+		fmt.Fprintf(w, ` %s`, tr("web_streaming_spotify_keeps_login"))
 	}
-	fmt.Fprint(w, `</p>
-	 <p class="note">New, and not yet tried with every app: if something does not work, say so on GitHub.</p>
-	 <p><button type="submit">Save</button></p></form></fieldset>`)
+	fmt.Fprintf(w, `</p>
+	 <p class="note">%s</p>
+	 <p><button type="submit">%s</button></p></form>`, tr("web_streaming_new"), tr("web_save"))
+	sectionClose(w)
+}
+
+// streamingSummary is the line on the shut card: what other apps can play to this device with, or Off.
+// AirPlay and Spotify Connect only where the device has them (here).
+func streamingSummary(c config.Streaming, here bool) []string {
+	var on []string
+	if here && c.AirPlay {
+		on = append(on, "AirPlay")
+	}
+	if here && c.Spotify {
+		on = append(on, "Spotify Connect")
+	}
+	if c.DLNA {
+		on = append(on, "DLNA")
+	}
+	if len(on) == 0 {
+		return []string{tr("web_off")}
+	}
+	return []string{strings.Join(on, ", ")}
 }
 
 // spotifyQuality names a Spotify Connect quality as the Spotify app does.
 func spotifyQuality(kbps int) string {
 	switch kbps {
 	case 96:
-		return "Normal (96 kbit/s)"
+		return tr("web_streaming_quality_normal")
 	case 320:
-		return "Very high (320 kbit/s)"
+		return tr("web_streaming_quality_very_high")
 	}
-	return "High (160 kbit/s, as it comes)"
+	return tr("web_streaming_quality_high")
 }
 
 func saveStreaming(r *http.Request) string {
@@ -99,7 +114,7 @@ func saveStreaming(r *http.Request) string {
 		if s := config.Get().Streaming; kbps != s.SpotifyKbps() || on("spotifynormalize") != s.SpotifyNormalize {
 			if err := streaming.Get().SetSpotifyChoices(kbps, on("spotifynormalize")); err != nil {
 				slog.Error("setup page: saving Spotify Connect's choices failed", "err", err)
-				return "could not save it"
+				return tr("web_streaming_could_not_save")
 			}
 		}
 		if streaming.Has2() && on("airplay2") == config.Get().Streaming.AirPlayClassic {
@@ -111,14 +126,14 @@ func saveStreaming(r *http.Request) string {
 		if config.Get().Streaming.AirPlaySetsVolume != on("airplayvolume") ||
 			config.Get().Streaming.AirPlay != on("airplay") || config.Get().Streaming.Spotify != on("spotify") ||
 			streaming.Has2() && config.Get().Streaming.AirPlayClassic == on("airplay2") {
-			return "could not save it"
+			return tr("web_streaming_could_not_save")
 		}
 	}
 	if on("dlna") != config.Get().Streaming.DLNA {
 		dlna.Get().Set(on("dlna"))
 	}
 	if config.Get().Streaming.DLNA != on("dlna") {
-		return "could not save it"
+		return tr("web_streaming_could_not_save")
 	}
 	slog.Info("setup page: streaming set", "airplay", on("airplay"), "spotify", on("spotify"), "dlna", on("dlna"))
 	return ""

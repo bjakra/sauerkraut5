@@ -26,6 +26,7 @@ import (
 	"github.com/HuskerMinion/techo5/echod/internal/layout"
 	"github.com/HuskerMinion/techo5/echod/internal/lib/hass"
 	"github.com/HuskerMinion/techo5/echod/internal/lib/hook"
+	"github.com/HuskerMinion/techo5/echod/internal/lib/locale"
 	"github.com/HuskerMinion/techo5/echod/internal/lib/safe"
 )
 
@@ -101,6 +102,7 @@ func init() {
 	// on a Dot, which has no screen to ask for it, nothing else would call it until a reminder of its
 	// own came due. One sent to it before then went nowhere, without a sound or a log line.
 	Get()
+	announce.SetSay(sayThroughHA)
 
 	// The Stop alarm or timer button, and anything else that means "stop", takes a reminder down too.
 	ring.Silences(func() bool { return Get().Stop() })
@@ -109,9 +111,10 @@ func init() {
 // Fire is one of this device's own reminders coming due: it goes off here and on the devices in
 // ringOn (config.RingEverywhere for all of them).
 func (f *Feature) Fire(label string, ringOn []string) {
-	// A reminder is its words. One with none, however it came to be saved, still says something.
+	// A reminder is its words. One with none, however it came to be saved, still says something, in
+	// the screen's language: it is shown and said here, and the devices it goes to show it as sent.
 	if strings.TrimSpace(label) == "" {
-		label = "Reminder"
+		label = locale.Text(config.Get().Screen.Language, "reminder_untitled")
 	}
 	r := Reminder{ID: newID(), Label: label, From: config.Get().Device.Name, At: time.Now()}
 	d := targets(ringOn, r.From)
@@ -216,14 +219,21 @@ func newID() string {
 // an alarm saying what it is for.
 func Say(words string) { sayThroughHA(words) }
 
+// SayOr is Say for a caller that needs to know the words went nowhere: unheard is called, before it
+// returns, when no Home Assistant was connected to take them (an add-on's speak, feature/addonapi).
+func SayOr(words string, unheard func()) { sayVia(words, unheard) }
+
 // sayThroughHA asks Home Assistant to say the label on this device. Its own chime is skipped, since
 // the reminder has just played one. preannounce goes as a template: Home Assistant 2026.9 refuses the
 // text "false" for it, and a template renders to a real false (#58).
-func sayThroughHA(label string) {
+func sayThroughHA(label string) { sayVia(label, nil) }
+
+func sayVia(label string, unheard func()) {
 	component.CallService.Emit(component.Call{
 		Service:   "assist_satellite.announce",
 		Data:      map[string]string{"entity_id": satellite(), "message": label},
 		Templates: map[string]string{"preannounce": "{{ false }}"},
+		Unheard:   unheard,
 	})
 }
 

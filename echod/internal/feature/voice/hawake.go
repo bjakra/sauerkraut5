@@ -3,6 +3,8 @@ package voice
 import (
 	"context"
 	"log/slog"
+	"math"
+	"sync/atomic"
 	"time"
 
 	esphome "github.com/ygelfand/go-esphome-device"
@@ -11,6 +13,7 @@ import (
 	"github.com/HuskerMinion/techo5/echod/internal/config"
 	"github.com/HuskerMinion/techo5/echod/internal/feature/phone"
 	"github.com/HuskerMinion/techo5/echod/internal/feature/ring"
+	"github.com/HuskerMinion/techo5/echod/internal/feature/wakeword"
 	"github.com/HuskerMinion/techo5/echod/internal/hardware/led"
 	"github.com/HuskerMinion/techo5/echod/internal/hardware/mic"
 	"github.com/HuskerMinion/techo5/echod/internal/lib/hook"
@@ -52,10 +55,26 @@ func (m watchMode) String() string {
 	return "streaming"
 }
 
-// confirmFor is how long Home Assistant has to hear a wake the device was not sure of. Measured on a
-// Raspberry Pi 5 running openWakeWord, two seconds of audio sent at once was answered in about half a
-// second; a slower server gets three times that before the question is dropped.
-const confirmFor = 1500 * time.Millisecond
+// How long Home Assistant has to hear a wake the device was not sure of: confirmStartFor for its engine
+// to say it is listening (WAKE_WORD_START), then confirmFor from there. Not hearing it in time is the
+// only "no" there is: Home Assistant's engine never says it heard nothing while the audio goes on
+// (its Wyoming client drops the connection when the run is stopped, without asking for a verdict), so
+// whatever it had yet to work through when the time ran out is lost, the word included (#795).
+//
+// Measured on a Raspberry Pi 5, two seconds of audio sent at once was answered in about half a second.
+// But openWakeWord 2.x starts every run on a fresh connection and fills eight seconds of silence in
+// front of the first chunk, so each question costs it about five times the audio it is sent, and a
+// slower or busier server than the Pi 5 ran past the 1.5 s this used to be: a household on 0.80 had
+// 13 of 16 real wakes refused. confirmFor gives it six times the Pi 5's time. A wake it does hear opens
+// as soon as it says so; only one it does not hear waits it out, and a wake the device is sure of meanwhile
+// opens its turn at once (start closes the question).
+//
+// Sending the two seconds at speaking pace instead would not help: openWakeWord works through what it
+// is sent in order either way, and at speaking pace the word would only reach it later.
+const (
+	confirmStartFor = 2 * time.Second
+	confirmFor      = 3 * time.Second
+)
 
 // A run that fails is tried again after a while, longer each time it fails in a row: a short wait for
 // one that went wrong, a long one when Home Assistant's pipeline has no wake word engine to run it with,
@@ -123,18 +142,37 @@ type watching struct {
 	mode watchMode
 	slot int
 
-	// peak is what the device's own engine scored the wake that is being confirmed.
-	peak float64
+	// peak is what the device's own engine scored the wake that is being confirmed, and clarity and mean
+	// how clearly the microphones heard it stand out then, at its peak and on average, for the
+	// nearest-device decision once Home Assistant has heard it too (#685). mean is NaN when it was not
+	// measured.
+	peak    float64
+	clarity float64
+	mean    float64
+
+	// weighed is clarity having been weighed by Nearest device in its decision, so the turn reports it
+	// (#727): a faint wake's, measured as it was claimed, or a confirmed one's that was claimed.
+	weighed bool
 
 	at      time.Time
 	stop    func()
 	timeout *time.Timer
+
+	// waitFor is what timeout was last set to: confirmStartFor as the question goes, confirmFor once Home
+	// Assistant's engine is listening.
+	waitFor time.Duration
 
 	// faint is a wake over the threshold that this device won with a low nearest-device score (#503),
 	// asked about all the same; from is when it was heard, which the turn reaches back to. A wake under
 	// the threshold is asked about as it is scored, so its from is at.
 	faint bool
 	from  time.Time
+
+	// heard is when a wake under the threshold was first heard, its early claim's time, which its claim
+	// against the other devices is dated from (#802): the question goes once the score has fallen
+	// away, up to detect's CandidateFor later, and a claim dated then looks back too short a way for
+	// one another device made as the word was said. Zero dates the claim from.
+	heard time.Time
 
 	// started is Home Assistant having said its engine is listening (WAKE_WORD_START).
 	started bool
@@ -144,12 +182,130 @@ type watching struct {
 
 	// byHA is a run Home Assistant ended (with an error) rather than one told to stop.
 	byHA bool
+
+	// settled ends the unsure claim the other devices were told of as this wake was asked about (#685):
+	// told whether Home Assistant heard it. Nil when none was made, and once it has run.
+	settled func(confirmed bool)
+}
+
+// settle ends w's unsure claim, once.
+func (w *watching) settle(confirmed bool) {
+	if f := w.settled; f != nil {
+		w.settled = nil
+		f(confirmed)
+	}
 }
 
 // Confirmation is a wake the device was not sure of that Home Assistant heard too.
 type Confirmation struct {
 	Slot int
 	Peak float64
+}
+
+// The nearest-device decision for a wake Home Assistant confirmed (#685). feature/nearest sets it, which
+// this package cannot import; without it the turn opens at once. decide is told whether this device
+// answers, and whether that came of a claim made with clarity (claimed), which the turn then reports.
+var confirmedContest atomic.Pointer[func(slot int, at time.Time, clarity, mean float64, settled func(confirmed bool), decide func(answer, claimed bool))]
+
+// SetConfirmedContest is feature/nearest putting a confirmed wake through its decision. settled is the
+// unsure claim's, if one was made (nil if not): the decision takes it back when it answers without
+// claiming the word, so a device waiting on the unsure claim is not left waiting.
+func SetConfirmedContest(f func(slot int, at time.Time, clarity, mean float64, settled func(confirmed bool), decide func(answer, claimed bool))) {
+	confirmedContest.Store(&f)
+}
+
+// The unsure claim for a wake being asked about (#685): feature/nearest sets it, and tells the other
+// devices, so one that heard the word for sure but less well waits on Home Assistant's answer. What it
+// returns is run once the question ends, with whether Home Assistant heard the word; nil for no claim.
+// mean is the claim's mean standout, NaN when it was not measured.
+var askingClaim atomic.Pointer[func(slot int, clarity, mean float64) func(confirmed bool)]
+
+// SetAskingClaim is feature/nearest telling the others of a wake being asked about.
+func SetAskingClaim(f func(slot int, clarity, mean float64) func(confirmed bool)) {
+	askingClaim.Store(&f)
+}
+
+// Whether another device in the house is asking Home Assistant about, or already had Home Assistant
+// confirm, the same wake word (#832). feature/nearest sets it.
+var peerWake atomic.Pointer[func(slot int, since time.Time) (active, confirmed bool)]
+
+// SetPeerWake is feature/nearest reporting whether another device in the house has an active unsure or
+// Home Assistant-confirmed claim for slot's wake word since from.
+func SetPeerWake(f func(slot int, since time.Time) (active, confirmed bool)) {
+	peerWake.Store(&f)
+}
+
+func (c *conversation) peerWakeState(slot int, since time.Time) (active, confirmed bool) {
+	if f := peerWake.Load(); f != nil {
+		return (*f)(slot, since)
+	}
+	return false, false
+}
+
+// PeerConfirmed tells the conversation that another device in the house just had Home Assistant confirm
+// word (#832), so a candidate wake being asked about here can join the nearest-device decision rather than
+// lose to the device whose question reached Home Assistant first.
+func (v *Voice) PeerConfirmed(word string) {
+	v.turn.post(event{kind: evPeerConfirmed, text: word})
+}
+
+// earlyClaim is an unsure claim made as a candidate's score first went over the confirm threshold, at
+// at with clarity and mean, before it is known whether it stays unsure and is asked about. The question takes
+// it over (confirm); one that never comes takes it back after earlyFor.
+type earlyClaim struct {
+	slot    int
+	at      time.Time
+	clarity float64
+	mean    float64
+	settled func(confirmed bool)
+}
+
+// earlyFor is how long an early unsure claim waits for its question: the longest a candidate is
+// followed before it is reported (detect's CandidateFor, 600 ms), and a little more.
+const earlyFor = 900 * time.Millisecond
+
+// claimEarly is a candidate's score going over the confirm threshold: the others are told at once,
+// as a device sure of the word tells them as its score crosses, so one that heard it less well holds
+// its decision for this one's question. Only when the question could be asked now.
+func (c *conversation) claimEarly(slot int) {
+	f := askingClaim.Load()
+	if f == nil || c.early != nil || !c.mayConfirm(slot) {
+		return
+	}
+	clarity, mean := 0.0, math.NaN()
+	if c.source != nil {
+		clarity, mean = c.source.Standout(claimSpan), c.source.StandoutMean(claimSpan)
+	}
+	if settled := (*f)(slot, clarity, mean); settled != nil {
+		c.early = &earlyClaim{slot: slot, at: c.now(), clarity: clarity, mean: mean, settled: settled}
+	}
+}
+
+// dropEarly takes back an early unsure claim no question took over.
+func (c *conversation) dropEarly() {
+	if e := c.early; e != nil {
+		c.early = nil
+		e.settled(false)
+	}
+}
+
+// claimSpan is how far back a candidate's clarity is measured: the span feature/nearest measures a wake
+// word over (its heard).
+const claimSpan = 1200 * time.Millisecond
+
+// decideMost is the longest a confirmed wake waits on the devices' decision: the longest window, and
+// time for a claim to cross the network. A decision lost on the way gives the run up rather than leave
+// the device waiting.
+const decideMost = config.MaxNearestWindowMs*time.Millisecond + 2*time.Second
+
+// deciding is a wake Home Assistant confirmed, with its run open (continued) or a fresh run to open once
+// won, and its audio held back while the devices decide which of them answers it. It belongs to the
+// conversation's loop.
+type deciding struct {
+	w         *watching
+	at        time.Time
+	gen       uint64
+	continued bool
 }
 
 // Confirmed is told of every wake Home Assistant confirmed, as the turn opens.
@@ -184,12 +340,19 @@ func (c *conversation) watchEvent(e event) bool {
 	case evRunStart:
 		// Whatever comes now is this run's: a run let go of before it closed has nothing more to say.
 		c.staleRun = false
+		c.runTail, c.lateRun = false, false
 		c.runURL = e.url
 		return true
 
 	case evWakeStart:
 		// Home Assistant's engine is listening, so the pipeline has one and the connection works.
 		if w := c.watch; w != nil && !w.closing {
+			if w.timeout != nil && !w.started {
+				// A question's time runs from here: what Home Assistant took to open the run and reach its
+				// engine is not the engine's to make up (#795).
+				w.timeout.Reset(confirmFor)
+				w.waitFor = confirmFor
+			}
 			w.started = true
 			if c.fallback {
 				slog.Info("home assistant is listening for the wake word again")
@@ -201,6 +364,50 @@ func (c *conversation) watchEvent(e event) bool {
 	case evWakeEnd:
 		c.heardOnHA()
 		return true
+
+	case evPeerConfirmed:
+		c.peerHeardOnHA(e.text)
+		return true
+
+	case evContested:
+		c.contested(e)
+		return true
+
+	case evCancel:
+		// Given up on while the devices decide: no turn opens for that wake, and its run is stopped.
+		if d := c.deciding; d != nil {
+			c.deciding = nil
+			if d.continued {
+				c.closeRun()
+			}
+		}
+		return false
+
+	case evWakeRejected:
+		// Home Assistant's check of the word (D912) comes after WAKE_WORD_END, which for a confirmed wake
+		// waiting on the devices' decision leaves the phase idle, where the turn's handling has nothing
+		// to end. The run it rejected is stopped as a cancel stops it, and a decision now opens nothing.
+		if d := c.deciding; d != nil && d.continued {
+			c.deciding = nil
+			slog.Info("Home Assistant's wake word check said no while the devices decided; not answering",
+				"slot", d.w.slot+1)
+			c.closeRun()
+			return true
+		}
+		// One while the question is still open is its answer, a no: the question closes now rather than
+		// waiting out its time, and the next is spaced out as after one not heard. It is not counted as
+		// not heard (unheardWarn): the engine did hear something, and its wake word list is not at fault.
+		if w := c.watch; w != nil && !w.closing && w.mode == watchConfirm {
+			if !w.faint {
+				c.confirmGap = min(2*c.confirmGap, confirmGapMax)
+				c.nextConfirm = c.now().Add(c.confirmGap)
+			}
+			slog.Info("Home Assistant's wake word check said no to the wake asked about", "slot", w.slot+1,
+				"peak", w.peak, "faint", w.faint)
+			c.closeWatch()
+			return true
+		}
+		return false
 
 	case evUnconfirmed:
 		if w := c.watch; w != nil && !w.closing && w.mode == watchConfirm && w.faint {
@@ -225,16 +432,26 @@ func (c *conversation) watchEvent(e event) bool {
 
 	case evCandidate:
 		c.confirm(e.slot, e.peak)
+		c.dropEarly() // a question that went ahead took it over
+		return true
+
+	case evCandidateStart:
+		c.claimEarly(e.slot)
 		return true
 
 	case evFaint:
-		if !c.confirmFaint(e.slot, e.at) && e.then != nil {
+		if !c.confirmFaint(e.slot, e.at, e.clarity) && e.then != nil {
 			safe.Go("faint wake", e.then)
 		}
 		return true
 
 	case evRunEnd:
 		c.runOpen = false
+		if c.deciding != nil && c.deciding.continued {
+			// The confirmed wake's run ended before the devices decided: a decision now opens nothing.
+			slog.Info("the confirmed wake's run ended before the devices decided")
+			c.deciding = nil
+		}
 		w := c.watch
 		if w == nil {
 			// A turn of the device's own (the direct brain, realtime voice) ends with its own: never the
@@ -264,6 +481,13 @@ func (c *conversation) watchEvent(e event) bool {
 		return true
 
 	case evError:
+		if c.deciding != nil && c.deciding.continued && c.watch == nil {
+			// The confirmed wake's run failed while the devices decided: no turn is open to fail with it,
+			// and Home Assistant ends the run itself. A decision now opens nothing.
+			slog.Info("the confirmed wake's run ended while the devices decided", "code", e.code)
+			c.deciding = nil
+			return true
+		}
 		w := c.watch
 		if w == nil {
 			// The end of a run at the wake word stage that was let go of before it closed: nothing failed,
@@ -285,6 +509,14 @@ func (c *conversation) watchEvent(e event) bool {
 		case ordinaryWakeErrors[e.code]:
 			slog.Debug("wake word run ended", "code", e.code)
 		case e.code == errDuplicate:
+			// When two devices both ask Home Assistant to confirm the same wake word (#832), the fainter
+			// one's score drops below ConfirmAt first and reaches Home Assistant first, so the clearer
+			// one's question comes back as a duplicate while the fainter one waits in the nearest-device
+			// contest. If a house peer had an active unsure or confirmed wake for this word, Home Assistant
+			// heard the word: join the decision rather than hand it to whichever device asked first.
+			if c.promoteCandidateOnDuplicate(w) {
+				return true
+			}
 			// Another device heard the same word first.
 			slog.Info("another device answered first", "slot", w.slot+1)
 			c.leds.Busy().Flash(led.WorkElsewhere, yieldFlash)
@@ -339,7 +571,16 @@ func (c *conversation) heardOnHA() {
 	if w == nil || w.closing {
 		return
 	}
+	// Heard: the claim the devices' decision makes stands in for the unsure one, unless nothing is
+	// claimed after all (no decision to put it through, or the microphones taken since).
+	settled := w.settled
+	w.settled = nil
 	c.dropWatch()
+	if confirmedContest.Load() == nil || c.micBusy() || w.mode != watchConfirm || w.faint {
+		if settled != nil {
+			settled(false)
+		}
+	}
 
 	// A call or a talk through a camera began after the run did: whatever was heard was not somebody
 	// in the room asking.
@@ -349,31 +590,135 @@ func (c *conversation) heardOnHA() {
 		return
 	}
 	slog.Info("home assistant heard the wake word", "slot", w.slot+1, "mode", w.mode, "local_peak", w.peak)
+	if w.mode == watchConfirm {
+		c.confirmGap, c.nextConfirm, c.unheard = 0, time.Time{}, 0
+	}
+
+	if w.mode == watchConfirm && !w.faint && c.contestConfirmed(w, settled, true) {
+		return
+	}
+	c.answerHeard(w, true)
+}
+
+// contestConfirmed puts a candidate wake w into feature/nearest's decision (#685, #832) and reports
+// whether it did. continued says whether Home Assistant's run is already open on speech-to-text (true when
+// this device's own watch heard the word; false when another device's did, so winning opens a fresh run
+// with no wake phrase).
+func (c *conversation) contestConfirmed(w *watching, settled func(bool), continued bool) bool {
+	f := confirmedContest.Load()
+	if f == nil {
+		return false
+	}
+	c.decided++
+	gen, slot, from, clarity, mean := c.decided, w.slot, w.from, w.clarity, w.mean
+	if !w.heard.IsZero() {
+		from = w.heard
+	}
+	c.deciding = &deciding{w: w, at: c.now(), gen: gen, continued: continued}
+	safe.Go("confirmed wake claim", func() {
+		(*f)(slot, from, clarity, mean, settled, func(answer, claimed bool) {
+			c.post(event{kind: evContested, gen: gen, answer: answer, claimed: claimed})
+		})
+	})
+	return true
+}
+
+// peerHeardOnHA promotes an open candidate confirmation run into the nearest-device decision when a house
+// peer's claim arrives already confirmed by Home Assistant (#832).
+func (c *conversation) peerHeardOnHA(word string) {
+	w := c.watch
+	if w == nil || w.closing || w.mode != watchConfirm || w.faint {
+		return
+	}
+	// The other device's claim names the word without a trial version on the end (wakeword.SharedName),
+	// as feature/nearest compares them; an older release's names it whole, which SharedName leaves the
+	// same or brings to the same.
+	if id := c.wordID(w.slot); word != "" && id != "" && wakeword.SharedName(word) != wakeword.SharedName(id) {
+		return
+	}
+	if confirmedContest.Load() == nil || c.micBusy() {
+		return
+	}
+	settled := w.settled
+	w.settled = nil
+	c.closeWatch()
+	c.confirmGap, c.nextConfirm, c.unheard = 0, time.Time{}, 0
+	slog.Info("another device's wake was confirmed by home assistant, joining the decision",
+		"slot", w.slot+1, "local_peak", w.peak)
+	c.contestConfirmed(w, settled, false)
+}
+
+// promoteCandidateOnDuplicate promotes w into the nearest-device decision when Home Assistant refused w as
+// a duplicate of another house peer's candidate or confirmed wake (#832).
+func (c *conversation) promoteCandidateOnDuplicate(w *watching) bool {
+	if w == nil || w.mode != watchConfirm || w.faint || confirmedContest.Load() == nil || c.micBusy() {
+		return false
+	}
+	since := w.at
+	if !w.heard.IsZero() {
+		since = w.heard
+	}
+	active, _ := c.peerWakeState(w.slot, since.Add(-3*time.Second))
+	if !active {
+		return false
+	}
+	settled := w.settled
+	w.settled = nil
+	c.endWatch()
+	c.confirmGap, c.nextConfirm, c.unheard = 0, time.Time{}, 0
+	slog.Info("home assistant already heard this wake on another device, joining the decision",
+		"slot", w.slot+1, "local_peak", w.peak)
+	return c.contestConfirmed(w, settled, false)
+}
+
+// contested is the devices' decision on a wake Home Assistant confirmed: the turn opens here, or the
+// run is given up to the device that answers. One for a wake whose run has since ended, or that a turn
+// asked for here took over, is too late to open anything.
+func (c *conversation) contested(e event) {
+	d := c.deciding
+	if d == nil || d.gen != e.gen {
+		slog.Debug("a late nearest-device decision on a confirmed wake, ignored", "answer", e.answer)
+		return
+	}
+	c.deciding = nil
+	d.w.weighed = e.claimed
+	if !e.answer {
+		slog.Info("another device answers the wake home assistant confirmed", "slot", d.w.slot+1)
+		c.leds.Busy().Flash(led.WorkElsewhere, yieldFlash)
+		if d.continued {
+			c.closeRun()
+		}
+		return
+	}
+	if c.micBusy() {
+		slog.Info("home assistant heard the wake word with the microphones cut or busy, ignored")
+		if d.continued {
+			c.closeRun()
+		}
+		return
+	}
+	c.answerHeard(d.w, d.continued)
+}
+
+// answerHeard opens the turn for a wake Home Assistant confirmed, either on w's open run (continued) or on
+// a fresh run with no wake phrase once another device's run heard the word (#832).
+func (c *conversation) answerHeard(w *watching, continued bool) {
 	// As the device's own wake word does (Voice.open): a word said over a ringing alarm or timer
 	// silences it first.
 	if ring.IsSounding() && ring.Silence() {
 		slog.Info("wake word over a ring, silencing it")
 	}
-	if w.mode == watchConfirm {
-		c.confirmGap, c.unheard = 0, 0
-	}
-	n := nextTurn{slot: w.slot, woke: true, at: c.now(), continued: true}
+	n := nextTurn{slot: w.slot, woke: true, at: c.now(), continued: continued, afterWatch: !continued}
 	if w.mode == watchConfirm {
 		// The request went on from the word while Home Assistant was asked: the turn reaches back to
-		// when the device scored it (historyFor, #477).
-		n.at, n.confirmed = w.from, true
+		// when the device scored it (historyFor, #477, #832).
+		n.at, n.confirmed, n.candidate, n.peak = w.from, true, !w.faint, w.peak
 	}
-	if !c.start(n) {
+	if w.weighed {
+		n.clarity = wakeClarity{dB: w.clarity, measured: true}
+	}
+	if !c.start(n) && continued {
 		c.closeRun()
-		return
-	}
-	switch {
-	case w.faint:
-		// Over the threshold: its score is the device's own wake score, as for any wake (wakescore.go).
-		c.wakeOpened(w.slot, w.from)
-	case w.mode == watchConfirm:
-		c.turn.Scored(w.peak)
-		Confirmed.Emit(Confirmation{Slot: w.slot, Peak: w.peak})
 	}
 }
 
@@ -394,7 +739,7 @@ func (c *conversation) confirm(slot int, peak float64) {
 	switch {
 	case !on.Confirm || slot != 0:
 		return
-	case c.phase != phaseIdle || c.watch != nil || c.pending != nil || c.draining || c.grace != nil:
+	case c.phase != phaseIdle || c.watch != nil || c.deciding != nil || c.pending != nil || c.draining || c.grace != nil:
 		slog.Debug("wake candidate not asked about, busy", "slot", slot+1, "phase", c.phase)
 		return
 	case !c.ha.Ready() || !haAnswers(slot) || c.micBusy():
@@ -413,19 +758,68 @@ func (c *conversation) confirm(slot int, peak float64) {
 	if c.confirmGap == 0 {
 		c.confirmGap = confirmGapMin
 	}
-	c.nextConfirm = c.now().Add(c.confirmGap)
+	now := c.now()
+	if e := c.early; e != nil && e.slot == slot {
+		if _, peerConf := c.peerWakeState(slot, e.at.Add(-600*time.Millisecond)); peerConf && confirmedContest.Load() != nil {
+			c.early = nil
+			w := &watching{
+				mode: watchConfirm, slot: slot, peak: peak, at: now, from: now,
+				clarity: e.clarity, mean: e.mean, heard: e.at,
+			}
+			c.confirmGap, c.nextConfirm, c.unheard = 0, time.Time{}, 0
+			slog.Info("another device's wake was already confirmed by home assistant, joining the decision",
+				"slot", slot+1, "local_peak", peak)
+			c.contestConfirmed(w, e.settled, false)
+			return
+		}
+	}
+	c.nextConfirm = now.Add(c.confirmGap)
 	c.openWatch(watchConfirm, slot, peak)
+	if e := c.early; e != nil && e.slot == slot {
+		// Told of as its score went over: the question keeps that claim, and the clarity it was made with.
+		c.early = nil
+		c.watch.clarity, c.watch.mean, c.watch.settled = e.clarity, e.mean, e.settled
+		// Its claim is dated then too, as the word was heard, not now that the score has fallen away.
+		c.watch.heard = e.at
+		return
+	}
+	c.watch.mean = math.NaN()
+	if c.source != nil {
+		c.watch.clarity, c.watch.mean = c.source.Standout(claimSpan), c.source.StandoutMean(claimSpan)
+	}
+	if f := askingClaim.Load(); f != nil {
+		c.watch.settled = (*f)(slot, c.watch.clarity, c.watch.mean)
+	}
+}
+
+// mayConfirm is whether a candidate could be asked about now, as confirm would: what claimEarly asks
+// before telling the others of one.
+func (c *conversation) mayConfirm(slot int) bool {
+	on := config.Get().Wake.OnHA
+	switch {
+	case !on.Confirm || slot != 0:
+		return false
+	case c.phase != phaseIdle || c.watch != nil || c.deciding != nil || c.pending != nil || c.draining || c.grace != nil:
+		return false
+	case !c.ha.Ready() || !haAnswers(slot) || c.micBusy():
+		return false
+	case c.now().Before(c.retryAt), c.now().Before(c.nextConfirm):
+		return false
+	case !c.busyAt.IsZero() && c.now().Sub(c.busyAt) < mic.Confirming+time.Second:
+		return false
+	}
+	return true
 }
 
 // confirmFaint asks Home Assistant about a wake over the threshold that this device won with a low
 // nearest-device score (#503), heard at at, and reports whether it did. One that can't be asked opens as
 // any wake does, so nothing said to the device is lost to the setting: unlike confirm, the spacing between
 // questions doesn't hold it back, since a wake over the threshold is not a steady sound near the word.
-func (c *conversation) confirmFaint(slot int, at time.Time) bool {
+func (c *conversation) confirmFaint(slot int, at time.Time, heard wakeClarity) bool {
 	switch {
 	case slot != 0 || config.Get().Wake.OnHA.FaintBelow() <= 0:
 		return false
-	case c.phase != phaseIdle || c.watch != nil || c.pending != nil || c.draining || c.grace != nil:
+	case c.phase != phaseIdle || c.watch != nil || c.deciding != nil || c.pending != nil || c.draining || c.grace != nil:
 		slog.Info("faint wake not asked about, busy; answering it", "phase", c.phase)
 		return false
 	case !c.ha.Ready() || !haAnswers(slot) || c.micBusy() || c.now().Before(c.retryAt):
@@ -437,6 +831,8 @@ func (c *conversation) confirmFaint(slot int, at time.Time) bool {
 	// The spacing between questions is the ordinary candidates' own: a faint ask leaves it as it was.
 	c.openWatch(watchConfirm, slot, 0)
 	c.watch.faint, c.watch.from = true, at
+	// Measured as the wake was claimed: the turn Home Assistant opens on reports it.
+	c.watch.clarity, c.watch.weighed = heard.dB, heard.measured
 	return true
 }
 
@@ -445,12 +841,29 @@ func (c *conversation) confirmFaint(slot int, at time.Time) bool {
 // second, so a mute, a call or a change of setting reaches the stream without needing an event of its
 // own.
 func (c *conversation) consider() {
+	if e := c.early; e != nil && (c.now().Sub(e.at) > earlyFor || c.phase != phaseIdle) {
+		// No question came: the word went over the threshold after all, and its own claim stands in,
+		// or it fell away too low or was not asked about.
+		c.dropEarly()
+	}
 	defer func() {
 		w := c.watch
 		c.hears.Store(w != nil && w.mode == watchStream && !w.closing && c.proven)
 	}()
 
 	if c.watch == nil {
+		if d := c.deciding; d != nil {
+			// Nothing else opens while the devices decide on a confirmed wake, and a decision lost on its
+			// way gives that run up rather than hold the device for good.
+			if c.now().Sub(d.at) > decideMost {
+				slog.Warn("no nearest-device decision on the confirmed wake, giving it up", "slot", d.w.slot+1)
+				c.deciding = nil
+				if d.continued {
+					c.closeRun()
+				}
+			}
+			return
+		}
 		// The cheap questions first: this runs on every event, a reply's audio included.
 		switch {
 		case c.phase != phaseIdle, c.pending != nil, c.draining, c.grace != nil:
@@ -537,7 +950,7 @@ func (c *conversation) openWatch(mode watchMode, slot int, peak float64) {
 	var history time.Duration
 	if mode == watchConfirm {
 		history = mic.Confirming
-		w.timeout = time.NewTimer(confirmFor)
+		w.timeout, w.waitFor = time.NewTimer(confirmStartFor), confirmStartFor
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	w.stop = cancel
@@ -569,6 +982,7 @@ func (c *conversation) endWatch() {
 		return
 	}
 	w.closing = true
+	w.settle(false)
 	w.stop()
 	if w.timeout != nil {
 		w.timeout.Stop()
@@ -584,6 +998,7 @@ func (c *conversation) dropWatch() {
 	if w == nil {
 		return
 	}
+	w.settle(false)
 	w.stop()
 	if w.timeout != nil {
 		w.timeout.Stop()
@@ -599,8 +1014,9 @@ func (c *conversation) watchTimeout() <-chan time.Time {
 	return nil
 }
 
-// confirmChunk is how much of what came before goes in one message: the queue to Home Assistant is
-// sized for frames, and two seconds at once would overflow it.
+// confirmChunk is how much of what came before goes in one message, in samples: the queue to Home
+// Assistant is sized for frames, and two seconds at once would overflow it. A turn's history goes in
+// the same pieces (sendHistory), well under the 65515 bytes one encrypted message carries (#728).
 const confirmChunk = mic.Rate / 2
 
 // watchAudio sends the microphones to a run at the wake word stage until told to stop. Nothing is sent
@@ -636,6 +1052,15 @@ func (c *conversation) watchAudio(ctx context.Context, pre []int16, frames <-cha
 	}
 }
 
+// CandidateStarting is a wake's score going over the confirm threshold, before it is known whether it
+// stays under the word's own: the other devices are told of it at once (#685).
+func (v *Voice) CandidateStarting(slot int) {
+	if micTaken() {
+		return
+	}
+	v.turn.post(event{kind: evCandidateStart, slot: slot})
+}
+
 // Candidate is a wake the device's own engine was not sure of, to be asked about when confirming is on.
 func (v *Voice) Candidate(slot int, peak float64) {
 	if micTaken() {
@@ -646,16 +1071,17 @@ func (v *Voice) Candidate(slot int, peak float64) {
 
 // WokeFaint is WokeAt for a wake word this device won with a low nearest-device score (feature/nearest,
 // #503): Home Assistant is asked to hear it too before the turn opens, and when it can't be, the turn
-// opens as WokeAt's does.
+// opens as WokeClear's does.
 //
 // Not over a ringing alarm or timer: the ring is what made the word sound faint, Home Assistant may not
 // hear it over the ring either, and a wake word over a ring has always silenced it.
-func (v *Voice) WokeFaint(slot int, at time.Time) {
+func (v *Voice) WokeFaint(slot int, at time.Time, dB float64) {
 	if micTaken() || slot != 0 || wakeCallApplies(slot) || ring.IsSounding() {
-		v.WokeAt(slot, at)
+		v.WokeClear(slot, at, dB)
 		return
 	}
-	v.turn.post(event{kind: evFaint, slot: slot, at: at, then: func() { v.WokeAt(slot, at) }})
+	v.turn.post(event{kind: evFaint, slot: slot, at: at, clarity: wakeClarity{dB: dB, measured: true},
+		then: func() { v.WokeClear(slot, at, dB) }})
 }
 
 // WakeOnHAChanged says a Home Assistant wake word setting changed, so a stream starts or stops now

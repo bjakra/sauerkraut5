@@ -52,10 +52,16 @@ func (d *Display) OpenCalendarDay(day time.Time) bool {
 	return true
 }
 
+// calendarsShown is whether this device shows any calendar, without which there is no calendar to open.
+func calendarsShown() bool { return len(home.Get().CalendarSources()) > 0 }
+
 func (d *Display) openCalendar(agenda bool) bool {
-	if len(home.Get().CalendarSources()) == 0 {
+	if !calendarsShown() {
 		return false
 	}
+	// An event added or removed a moment ago is on the page that is opened now, not up to a quarter of
+	// an hour later (#899): a copy over a minute old is read again.
+	home.Get().FreshenCalendar()
 	now := time.Now()
 	d.mu.Lock()
 	d.calUntil, d.calMonth, d.calDay, d.calDetail = now.Add(calendarShow), firstOfMonth(now), time.Time{}, nil
@@ -70,22 +76,32 @@ func (d *Display) openCalendar(agenda bool) bool {
 // agendaEvents is this month's and the next's events together, which hold every day the agenda shows,
 // and whether both have been read.
 func agendaEvents(now time.Time) ([]hass.Event, bool) {
-	first := firstOfMonth(now)
-	return monthsEvents(first, first.AddDate(0, 1, 0))
+	events, ok, _ := agendaRead(now)
+	return events, ok
 }
 
-// monthsEvents is the events of the months holding from and to, and of those between, together, and
-// whether all of them have been read. An event running across the turn of a month is in both: it is
-// kept once.
-func monthsEvents(from, to time.Time) ([]hass.Event, bool) {
+// agendaRead is agendaEvents and, when they are not all there, why not (monthsRead).
+func agendaRead(now time.Time) ([]hass.Event, bool, home.CalendarTrouble) {
+	first := firstOfMonth(now)
+	return monthsRead(first, first.AddDate(0, 1, 0))
+}
+
+// monthsRead is the events of the months holding from and to, and of those between, together, and
+// whether all of them have been read, and if not, why not: the first month's trouble that has one.
+// An event running across the turn of a month is in both: it is kept once.
+func monthsRead(from, to time.Time) ([]hass.Event, bool, home.CalendarTrouble) {
 	var months [][]hass.Event
 	ok := true
+	trouble := home.CalendarFine
 	for m := firstOfMonth(from); !m.After(to); m = m.AddDate(0, 1, 0) {
-		more, read := home.Get().MonthEvents(m)
+		more, read, why := home.Get().MonthRead(m)
 		ok = ok && read
+		if trouble == home.CalendarFine {
+			trouble = why
+		}
 		months = append(months, more)
 	}
-	return joinMonths(months), ok
+	return joinMonths(months), ok, trouble
 }
 
 // joinMonths is the months' events one after another, an event in more than one of them (one running
@@ -145,14 +161,15 @@ func (d *Display) calendarScene(s *scene, now time.Time) {
 	h := home.Get()
 	var events []hass.Event
 	var loaded bool
+	var trouble home.CalendarTrouble
 	switch {
 	case agenda:
-		events, loaded = agendaEvents(now)
+		events, loaded, trouble = agendaRead(now)
 	case week && !day.IsZero():
 		first := weekStart(day)
-		events, loaded = monthsEvents(first, first.AddDate(0, 0, 6))
+		events, loaded, trouble = monthsRead(first, first.AddDate(0, 0, 6))
 	default:
-		events, loaded = h.MonthEvents(month)
+		events, loaded, trouble = h.MonthRead(month)
 	}
 	names := map[string]string{}
 	for _, c := range h.Calendars() {
@@ -161,7 +178,7 @@ func (d *Display) calendarScene(s *scene, now time.Time) {
 	c := config.Get().Calendar
 	s.showCalendar = true
 	s.cal = calendarView{month: month, day: day, week: week, agenda: agenda, detail: detail, scroll: scroll, events: events,
-		loaded: loaded, names: names, order: h.CalendarSources(), hidden: hiddenHere(c), chipsOpen: chips, now: now}
+		loaded: loaded, trouble: trouble, names: names, order: h.CalendarSources(), hidden: hiddenHere(c), chipsOpen: chips, now: now}
 	if !c.NoWeather {
 		s.cal.forecast = h.Forecast()
 	}
@@ -172,6 +189,13 @@ func (d *Display) calendarScene(s *scene, now time.Time) {
 func (d *Display) calendarViewLocked() (day, week, agenda bool) {
 	return !d.calDay.IsZero() && !d.calWeek, !d.calDay.IsZero() && d.calWeek, d.calDay.IsZero() && d.calAgenda
 }
+
+// calSameFinger is how long after a notch the next one from the same place is still the same finger's.
+const calSameFinger = 1500 * time.Millisecond
+
+// calFingerDown is whether a finger is on the screen, which is when a swipe's further notches arrive; a
+// variable for the tests, which have no touchscreen.
+var calFingerDown = func() bool { return touch.Get().Touched() }
 
 // calendarGesture is a touch on the calendar page. Every touch keeps it up a while longer.
 func (d *Display) calendarGesture(g touch.Gesture) {
@@ -211,6 +235,15 @@ func (d *Display) calendarGesture(g touch.Gesture) {
 		// A long day's list, the day's hours or the agenda: up shows the later ones, down the earlier.
 		if d.calDetail != nil || d.r == nil {
 			return
+		}
+		// One page for one finger. A swipe reports a notch for every stretch the finger travels, each
+		// from where it came down, and a page for each threw a short drag several pages on and one
+		// across a Skylight to the end of the list.
+		if from := image.Pt(g.X, g.Y); calFingerDown() && from == d.calPagedFrom && time.Since(d.calPagedAt) < calSameFinger {
+			d.calPagedAt = time.Now()
+			return
+		} else {
+			d.calPagedFrom, d.calPagedAt = from, time.Now()
 		}
 		switch {
 		case day && timelineOn:
@@ -280,11 +313,12 @@ func (d *Display) calendarGesture(g touch.Gesture) {
 			d.calScroll = d.calKept // back where the agenda was
 		}
 	case calMonthView:
-		if week {
-			d.calMonth = firstOfMonth(d.calDay)
-		} else {
-			d.calMonth = firstOfMonth(now)
+		// Today's month when today is in the week shown (or from the agenda or day), else that week's.
+		anchor := now
+		if week && (daysBetween(d.calDay, now) < 0 || daysBetween(d.calDay, now) >= 7) {
+			anchor = d.calDay
 		}
+		d.calMonth = firstOfMonth(anchor)
 		d.calAgenda, d.calWeek, d.calFromWeek, d.calDay, d.calScroll = false, false, false, time.Time{}, 0
 	case calViewWeek:
 		// The week holding today when today is in the month shown, else the month's first week.

@@ -14,7 +14,11 @@
 // so this has to be set rather than followed.
 package triggers
 
-import "strings"
+import (
+	"strings"
+	"unicode"
+	"unicode/utf8"
+)
 
 // A Set is one language's words. Stems are used where a language inflects: the German "regn" carries
 // regnet, regnerisch and regnen; the Spanish "llov" carries llueve, lloviendo and lloverá.
@@ -50,16 +54,23 @@ var Languages = map[string]Set{
 		Camera:     []string{"カメラ", "の映像", "を映して"},
 	},
 	"en": {
-		Weather:    []string{"weather", "forecast", "temperature", "rain", "snow", "how hot", "how cold", "storm", "radar", "weather map"},
-		Radar:      []string{"radar", "rain map", "weather map"},
-		NotWeather: []string{"sound", "noise", "play rain", "play the rain", "put on rain", "put on the rain", "put on some rain"},
-		GoHome:     []string{"go home", "home screen", "main screen"},
-		Camera:     []string{"show", "camera"},
+		Weather: []string{"weather", "forecast", "temperature", "rain", "snow", "how hot", "how cold", "storm", "radar", "weather map"},
+		Radar:   []string{"radar", "rain map", "weather map"},
+		NotWeather: []string{"sound", "noise", "play rain", "play the rain", "put on rain", "put on the rain", "put on some rain",
+			// A temperature indoors is the room's, not the weather's (#900).
+			"room", "kitchen", "kitchenette", "office", "basement", "garage", "inside", "indoors", "in here", "in the house",
+			"thermostat", "freezer", "fridge", "water temperature"},
+		GoHome: []string{"go home", "home screen", "main screen"},
+		Camera: []string{"show", "camera"},
 	},
 	"de": {
 		Weather: []string{"wetter", "vorhersage", "temperatur", "regen", "regn", "schnee", "schnei", "sturm", "gewitter",
 			"wie warm", "wie kalt", "sonnig", "bewölkt", "niederschlag", "radar"},
-		Radar:  []string{"radar", "regenkarte", "wetterkarte", "niederschlagskarte"},
+		Radar: []string{"radar", "regenkarte", "wetterkarte", "niederschlagskarte"},
+		// A temperature indoors is the room's, not the weather's (#900): "Wie warm ist es im Zimmer?",
+		// "Zimmertemperatur", "Badtemperatur". Words that ask for outside still bring up the forecast.
+		NotWeather: []string{"zimmer", "raumtemperatur", "badtemperatur", "badezimmer", "küche", "drinnen", "im haus",
+			"in der wohnung", "im büro", "im keller", "thermostat", "heizung"},
 		GoHome: []string{"startbildschirm", "hauptbildschirm", "zurück zur uhr", "zeig die uhr"},
 		Camera: []string{"zeig", "kamera"},
 	},
@@ -79,6 +90,26 @@ var Languages = map[string]Set{
 		Radar:  []string{"radar", "carte des pluies", "carte météo", "carte meteo"},
 		GoHome: []string{"écran d'accueil", "ecran d'accueil", "page d'accueil", "retour à l'horloge", "retour a l'horloge", "montre l'horloge"},
 		Camera: []string{"montre", "affiche", "caméra", "camera"},
+	},
+	"ca": {
+		// Not "neu" or "plou" alone: they are inside "neutral" and "plough", which Match all would take as
+		// the weather.
+		Weather: []string{"el temps", "quin temps", "previsió", "temperatura", "pluja", "plourà", "plovent",
+			"plou avui", "plou demà", "neu avui", "neu demà", "nevarà", "nevant",
+			"tempesta", "assolellat", "ennuvolat", "radar"},
+		Radar:  []string{"radar", "mapa de pluja", "mapa del temps"},
+		GoHome: []string{"pantalla d'inici", "ves a l'inici", "torna al rellotge", "mostra el rellotge"},
+		Camera: []string{"mostra", "ensenya", "càmera"},
+	},
+	"ca-valencia": {
+		// Not "neu" or "plou" alone: they are inside "neutral" and "plough", which Match all would take as
+		// the weather.
+		Weather: []string{"el temps", "quin temps", "previsió", "temperatura", "pluja", "plourà", "plovent",
+			"plou hui", "plou demà", "neu hui", "neu demà", "nevarà", "nevant",
+			"tempesta", "assolellat", "ennuvolat", "radar"},
+		Radar:  []string{"radar", "mapa de pluja", "mapa del temps"},
+		GoHome: []string{"pantalla d'inici", "ves a l'inici", "torna al rellotge", "mostra el rellotge"},
+		Camera: []string{"mostra", "ensenya", "càmera"},
 	},
 	"gl": {
 		// Not "neve" alone: it is inside the English "never", which Match all would take as the weather.
@@ -105,6 +136,24 @@ var Languages = map[string]Set{
 		GoHome: []string{"beginscherm", "startscherm", "terug naar de klok", "laat de klok zien"},
 		Camera: []string{"laat", "toon", "camera"},
 	},
+	"pl": {
+		// Matched inside what was heard, and under Match all inside every other language too, so each
+		// form with diacritics also without them, as speech to text sometimes leaves them off. "pogod"
+		// carries pogoda, pogody, pogodę and pogodzie. Not "pada" alone: it is inside "spada" and the
+		// Spanish "espada"; not a bare "temperatura", which is a room's thermostat as often as the
+		// weather.
+		Weather: []string{"pogod", "prognoz", "temperatura na zewnątrz", "temperatura na zewnatrz", "temperatura na dworze",
+			"jaka będzie temperatura", "jaka bedzie temperatura", "ile stopni na", "ile będzie stopni", "ile bedzie stopni",
+			"deszcz", "czy pada", "będzie padać", "bedzie padac", "śnieg", "snieg", "śnieżn", "burza", "burzy", "burze",
+			"ulewa", "ulewy", "opady", "opadów", "opadow", "słonecznie", "slonecznie", "pochmurno", "zachmurzenie",
+			"jak ciepło", "jak cieplo", "jak zimno", "radar"},
+		Radar: []string{"radar", "mapa opadów", "mapę opadów", "mapa opadow", "mape opadow", "mapa deszczu", "mapę deszczu",
+			"mape deszczu", "mapa pogody", "mapę pogody", "mape pogody", "mapa pogodowa", "mapę pogodową", "mape pogodowa"},
+		NotWeather: []string{"odgłos", "odglos", "dźwięk", "dzwiek", "szum", "puść deszcz", "pusc deszcz", "włącz deszcz", "wlacz deszcz"},
+		GoHome: []string{"ekran główny", "ekran glowny", "ekranu głównego", "ekranu glownego", "ekran startowy", "wróć do zegara",
+			"wroc do zegara", "powrót do zegara", "powrot do zegara", "pokaż zegar", "pokaz zegar"},
+		Camera: []string{"pokaż", "pokaz", "kamera", "kamerę", "kamere", "kamery", "kamerze", "podgląd", "podglad"},
+	},
 	"pt": {
 		// Matched inside what was heard, so "tempo" alone is left out: it is in "quanto tempo" (how long)
 		// and timers. The weather is asked for in phrases instead, and "temporal" too: alone, it is the
@@ -123,6 +172,22 @@ var Languages = map[string]Set{
 			"volta para o relogio", "voltar ao relógio", "voltar ao relogio", "mostra o relógio", "mostra o relogio",
 			"volta pro início", "volta pro inicio", "volta para o início", "volta para o inicio", "tela de início", "tela de inicio"},
 		Camera: []string{"mostra", "mostre", "mostrar", "câmera", "camera"},
+	},
+	"ro": {
+		// Each word with diacritics also without them: speech to text often leaves them off. Not "vreme"
+		// alone: it is inside "devreme" (early), said to alarms, and "în vreme ce". Not "ninge" alone: it
+		// is inside Dutch plurals (rekeningen, woningen), which Match all would take as the weather. Not
+		// "cate grade" alone: it is inside the English "duplicate grade", as "temperatur" is inside
+		// "temperature"; "temperatura" is not.
+		Weather: []string{"vremea", "ce vreme", "vremii", "meteo", "prognoz", "temperatura", "temperatură",
+			"câte grade", "cate grade sunt", "cate grade afara", "cate grade afară",
+			"ploaie", "plouă", "ploua", "harta ploilor", "va ninge", "ninge azi", "ninge mâine", "ninge maine",
+			"ninge afară", "ninge afara", "o să ningă", "o sa ninga", "ninsoare", "zăpadă", "zapada",
+			"furtun", "însorit", "insorit", "înnorat", "innorat", "radar"},
+		Radar:      []string{"radar", "harta ploilor", "harta meteo", "harta vremii"},
+		NotWeather: []string{"sunet de ploaie", "sunete de ploaie", "sunetul ploii", "zgomot de ploaie", "pune ploaie"},
+		GoHome:     []string{"înapoi la ceas", "inapoi la ceas", "arată ceasul", "arata ceasul", "ecranul principal"},
+		Camera:     []string{"arată", "arata", "afișează", "afiseaza", "camera"},
 	},
 	"ru": {
 		// Matched inside what was heard, so each form is listed where the stem is inside another word:
@@ -182,9 +247,67 @@ func matches(heard string, lang string, pick func(Set) []string) bool {
 // rain map rather than the forecast; AboutGoingHome whether it asked for the clock back; AboutCamera
 // whether it is worth matching against the camera names at all.
 func AboutWeather(heard, lang string) bool {
-	return matches(heard, lang, func(s Set) []string { return s.Weather }) &&
-		!matches(heard, lang, func(s Set) []string { return s.NotWeather })
+	return matches(heard, lang, func(s Set) []string { return s.Weather }) && !notWeather(heard, lang)
 }
+
+// notWeather is whether heard has one of NotWeather's words in it as a word, not inside another: "in
+// here" is not in "the weather in Hereford", nor "room" in "Broomfield", and either took the forecast
+// away from a real weather question. An English single word ends where a word ends, or with an s on
+// the end ("rooms", "sounds"), but may have letters before it: "room" is in "bedroom", "bathroom" and
+// "sunroom" (#900), and not in "Broomfield", nor "office" in "Officer". A phrase with a space in it, in
+// any language, is whole words at both ends ("im haus" is not in "im Hausruck"). The other single
+// words stay as they are anywhere: a German compound has the word inside it (Wohnzimmer,
+// Zimmertemperatur), and Polish, Portuguese, Russian and Turkish words change their endings.
+func notWeather(heard, lang string) bool {
+	h := strings.ToLower(heard)
+	for code, s := range Languages {
+		// The tables sets picks: the one named, or all of them for a language with none.
+		if _, ok := Languages[lang]; ok && code != lang {
+			continue
+		}
+		for _, w := range s.NotWeather {
+			phrase := strings.Contains(w, " ")
+			switch {
+			case code == "en":
+				if hasWord(h, w, phrase, true) {
+					return true
+				}
+			case phrase:
+				if hasWord(h, w, true, false) {
+					return true
+				}
+			case strings.Contains(h, w):
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// hasWord is whether w is in h with no letter or digit after it, or, with plural, an s and then none;
+// with left, also none before it.
+func hasWord(h, w string, left, plural bool) bool {
+	for from := 0; from <= len(h); {
+		i := strings.Index(h[from:], w)
+		if i < 0 {
+			return false
+		}
+		at, end := from+i, from+i+len(w)
+		if r, _ := utf8.DecodeLastRuneInString(h[:at]); !left || at == 0 || !wordRune(r) {
+			rest := h[end:]
+			if plural && strings.HasPrefix(rest, "s") {
+				rest = rest[1:]
+			}
+			if r, _ := utf8.DecodeRuneInString(rest); rest == "" || !wordRune(r) {
+				return true
+			}
+		}
+		from = at + 1
+	}
+	return false
+}
+
+func wordRune(r rune) bool { return unicode.IsLetter(r) || unicode.IsDigit(r) }
 
 func AboutRadar(heard, lang string) bool {
 	return matches(heard, lang, func(s Set) []string { return s.Radar })

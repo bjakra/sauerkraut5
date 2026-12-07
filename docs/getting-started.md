@@ -35,7 +35,7 @@ unit. The 1st gen also has a 1 MP camera where the 2nd gen has 13 MP, and the bo
 is `crown`. On boot images before v1.0.1, a quick tap of the mute button to unmute leaves the camera
 off until the unit is rebooted; the v1.0.1 boot image fixes that, and a unit installed earlier gets it
 by [updating its boot image](install.md#updating-the-boot-image). The Echo Dot 3rd gen from 2018
-(`donut`, model D9N29T) runs TECHO5 Dot, see [below](#the-echo-dot-3rd-gen-donut), and so, experimentally,
+(`donut`, model D9N29T) runs TECHO5 Dot, see [below](#the-echo-dot-3rd-gen-donut), and so
 does the Echo Input (`cupcake`, model C1125P), see [below](#the-echo-input-cupcake). Other Echos (the
 2019 Dot 3rd gen, the Dot with a clock, later Dots, and so on) are **not** supported.
 
@@ -98,14 +98,18 @@ board is called out — `checkers`, `cronos`, `crown`.
    (amonet branch `mt8163-crown`).
    *Check:* the Show boots into TWRP.
 
-   **Shortcut: straight from TWRP.** Steps 2 to 4 can be skipped. Download the LineageOS zip from step
-   2's thread, and with the Show still in TWRP and connected by USB, get the installer and run it with it:
+   **Shortcut: straight from TWRP.** Steps 2 to 4 can be skipped. Download the **2026-09-04** LineageOS zip
+   from step 2 (`lineage-18.1-20260904-UNOFFICIAL-cronos.zip` on a Show 5 2nd gen,
+   `lineage-18.1-20260904-UNOFFICIAL-checkers.zip` on a Show 5 1st gen, or
+   `lineage-18.1-20260904-UNOFFICIAL-crown.zip` on a Show 8 1st gen), and with the Show still in TWRP and
+   connected by USB, get the installer and run it:
    ```
    git clone https://github.com/HuskerMinion/techo5
    cd techo5
-   python3 tools/install-show.py --lineage-zip lineage-18.1-XXXXXXXX-UNOFFICIAL-cronos.zip --wifi "MyNetwork"
+   python3 tools/install-show.py --lineage-zip ~/Downloads/lineage-18.1-20260904-UNOFFICIAL-cronos.zip --wifi "<wifi-name>"
    ```
-   It installs LineageOS only for its drivers, without starting it, and gives TECHO5 your Wi-Fi (it asks
+   Replace `<wifi-name>` with your Wi-Fi network's name, and swap the zip's file name on a 1st gen Show 5 or Show 8
+   (if the zip is in your `Downloads` folder or the parent folder, just the file name works too). It installs LineageOS only for its drivers, without starting it, and gives TECHO5 your Wi-Fi (it asks
    for the passphrase). It checks that the zip is for this board before erasing anything, and that its
    Wi-Fi driver matches TECHO5's kernel right after installing it; a wrong zip stops it there, with the
    Show still in TWRP to run again with the right one. Tested on the Show 5 2nd gen; the 1st gen and the Show 8 take the same command
@@ -260,7 +264,10 @@ TWRP is the same `to-twrp --yes`; from TWRP,
 The 2018 Echo Input (model C1125P, `cupcake`) is the Echo Dot 3rd gen's board without a speaker: sound
 comes from its 3.5 mm line out or a Bluetooth speaker, it has one LED in place of the ring, and only the
 action and mute buttons. It runs the Echo Dot 3rd gen's release, installer and daemon build as they
-are. **Experimental: not yet tried on a unit**, so keep the installer's backups and report what you find.
+are. **Working on one unit** so far, so keep the installer's backups and report what you find.
+**Update Fire OS to 6.5.7.5** (`NS6575/8338`) before installing, by sideloading it in TWRP if the unit
+came on something older: on 6.5.3 the Wi-Fi firmware crashes about two minutes after boot and the Echo
+Input drops off the network.
 
 It's unlocked with the kamakiri-cupcake kit over its micro-USB socket, with no soldering, by hand as
 [its XDA thread](https://xdaforums.com/t/unlock-root-twrp-unbrick-amazon-echo-input-2018-cupcake.4797603/)
@@ -337,12 +344,22 @@ Every installer (`install-show.py`, `install-athena.py`, `install-skylight.py`, 
 python3 tools/install-show.py --for-someone-else
 ```
 
+## Letting Home Assistant add it with nothing typed
+
+`install-show.py`, `install-athena.py` and `install-skylight.py` take `--let-home-assistant-add` for a device you install for yourself. Name, Wi-Fi and SSH key are written as usual, but no Home Assistant key: none is printed or kept in `backups/<serial>/`, and a key an earlier install left on the device is removed. On its first start with a network, the device lets a Home Assistant add it for 30 minutes: choose **Add** under Discovered, with nothing to type, and Home Assistant sets the key. If nobody adds it in time, the window shuts with a random key, and the setup page's **Let a Home Assistant add this device** (Network) opens another. SSH, with `--ssh-key`, starts once Home Assistant has added the device: the device keeps SSH off while it has no key. Home Assistant sends the key it sets over your network unencrypted, as it does for ESPHome devices, so use it on a network you trust. Adding a device with nothing typed needs a recent Home Assistant (tested with 2026.9). It cannot be used with `--key-file` or `--for-someone-else`.
+
+```
+python3 tools/install-show.py --name "Kitchen" --let-home-assistant-add
+```
+
 ## After installing (every device)
 
 1. **Add it.** Home Assistant discovers it as an ESPHome device (Settings → Devices & services).
    Paste the encryption key the installer printed. It's also saved in
    `backups/<serial>/home-assistant.key` (a Show or Spot installed before 2026-09-19:
-   `backups/<serial>/api.psk`); keep that folder.
+   `backups/<serial>/api.psk`); keep that folder. Installed with `--let-home-assistant-add`, there is
+   no key to paste: choose Add within 30 minutes of its first start (see
+   [above](#letting-home-assistant-add-it-with-nothing-typed)).
 2. **Allow it to perform Home Assistant actions.** On the device's ESPHome entry → Configure, turn on
    **Allow the device to perform Home Assistant actions**. The radio favorites, phone call events and
    some screen features need it.
@@ -353,9 +370,13 @@ python3 tools/install-show.py --for-someone-else
 4. **Updates** from then on come from Home Assistant's update card: signed releases install into the
    spare slot and roll back on their own if they don't come up healthy. **Update channel** in Home
    Assistant is *stable* unless you change it; *dev* follows test builds, for a device being worked
-   on. **Install updates automatically** (in Home Assistant, or on the setup page's General tab,
+   on. **Install updates automatically** (in Home Assistant, or on the setup page's System tab,
    under Updates) installs a new release by itself between 2 and 5 AM, while nothing is playing. It
    is off until you turn it on.
+   A regression that shows up after an update has committed itself is undone with **Roll back** in
+   Home Assistant (diagnostic): the device boots the release in its other slot again, which
+   **Other slot** shows. It refuses unless that slot is one that committed itself, and installing
+   updates automatically skips the release rolled back from until a newer one is out.
 5. **Optional:**
    - [phone calls](phone.md) through your own SIP provider;
    - SSH (keys only) through the `ssh_keys` action and the SSH switch;
@@ -413,17 +434,19 @@ pipeline rather than the device: Home Assistant is replying in text only.
    the device's media player entity in Media player entity, type a message and press Perform action.
    - If it speaks, the pipeline is what is wrong: back to step 2.
    - If it stays silent, the device's own log says whether any audio arrived. On the device's setup
-     page, **General → Download diagnostics** gives the last of it, and that file can go straight
+     page, **Status → Download diagnostics** gives the last of it, and that file can go straight
      into an issue. With SSH on, the whole log is `/data/techo5-linux/techo5.log` (`echod.log` on
      the Dot).
-4. **Reply delivery.** The device has a Reply delivery setting: *Whole file* fetches the reply and
-   plays it, *Streamed* plays it as it arrives. Whole file is the default because it survives a slow
-   network better, but it needs to be able to reach the address Home Assistant gives it for the audio.
-   Where it cannot, the device falls back to the streamed copy on its own (releases from 2026-09-20
-   on), and setting Reply delivery to **Streamed** makes that permanent. *Early* fetches the reply
-   while the agent is still writing it, when Home Assistant offers that (an agent that streams its
-   answer): long answers start sooner, at the cost of a possible pause where the agent is slower
-   than the speech.
+4. **The reply's address.** Replies come from an address Home Assistant gives the device for the
+   audio, at full quality, and play as the speech arrives. The device has to be able to reach that
+   address. Where it cannot, it says so in its log (`the reply could not be fetched from Home
+   Assistant`) and asks Home Assistant for the replies over its own connection instead, at 16 kHz,
+   until it restarts; that reply is the one lost. Fixing the address (below) brings full-quality
+   replies back after a restart. The **Reply delivery** setting only chooses how the audio is
+   buffered: *Whole file* (the default) and *Streamed* fetch the reply once the agent has written it,
+   *Early* while the agent is still writing it, when Home Assistant offers that (an agent that
+   streams its answer): long answers start sooner, at the cost of a possible pause where the agent is
+   slower than the speech.
 5. **Home Assistant on HTTPS with its own certificate.** If Home Assistant's address is `https://` with
    a self-signed certificate, or one issued for a different name than the one the device is given,
    the device refuses the download and the log says `x509: certificate`. The fix that keeps checking
@@ -443,7 +466,7 @@ pipeline rather than the device: Home Assistant is replying in text only.
 | Step | Windows | Linux | macOS |
 |---|---|---|---|
 | Unlock: Show 5 (amonet-cronos) | Yes (fastbrick) | Yes | Use a Linux live USB |
-| Unlock: Dot (amonet-biscuit) | Yes (`fastbrick.bat`/`fastbrick.ps1`, in the release ZIP) | Yes | Use a Linux live USB |
+| Unlock: Dot (amonet-biscuit) | Yes (`fastbrick.bat`/`fastbrick.ps1`, in the release ZIP) | Yes | Yes (`fastbrick.sh`, with `bin/fastboot-macos` from the v2.0.1 release ZIP) |
 | Unlock: Spot (amonet-rook) | Yes (fastbrick, as on the bench unit) | Yes | A Linux live USB, or `fastboot -S 1G` (below) |
 | LineageOS (Show 5, Spot) | Yes | Yes | Yes (TWRP and `adb` only) |
 | Install TECHO5 on the Show 5 (`install-show.py`) | **Yes** | **Yes** | **Yes** |
@@ -463,6 +486,12 @@ pipeline rather than the device: Home Assistant is replying in text only.
 - `screen` is built in, for working on a unit by hand: `screen /dev/cu.usbmodem* 115200`.
 - The amonet BootROM steps need Linux. A live USB (Ubuntu) is more reliable than a virtual machine:
   the exploit re-enumerates USB mid-way, and VM USB passthrough often loses the device.
+- The Dot's unlock runs straight from a Mac: amonet-biscuit's `fastbrick.sh` works in the Dot's
+  fastboot mode, never the BootROM. This needs `amonet-biscuit-v2.0.1.zip`, the release attached to
+  the [XDA thread](https://xdaforums.com/t/unlock-root-twrp-unbrick-amazon-echo-dot-2nd-gen-2016-biscuit.4761416/): its `fastbrick.sh` picks `bin/fastboot-macos` on macOS (a universal build, Apple
+  Silicon and Intel), clears the quarantine flag macOS puts on it, and runs on macOS's own bash 3.2
+  without `timeout`. The `mt8163-biscuit` branch on GitHub is still v2.0.0, which has none of this
+  and ships only Linux and Windows `fastboot`; with that one, use a Linux live USB.
 - The Spot's unlock also works straight from a Mac with Apple Silicon, tested on one unit
   ([#394](https://github.com/HuskerMinion/techo5/issues/394)). Its `fastbrick.img` is 32 bytes over the
   download size the Spot reports, so current `fastboot` refuses it; `-S 1G` makes it send the image

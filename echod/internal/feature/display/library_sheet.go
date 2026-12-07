@@ -4,8 +4,11 @@ package display
 
 import (
 	"context"
+	"errors"
 	"image"
 	"log/slog"
+	"net"
+	"net/http/httptrace"
 	"slices"
 	"strings"
 	"sync"
@@ -176,7 +179,10 @@ type librarySheet struct {
 	base string
 	// from is the media player the library was opened for, a media sheet's or a card's; empty for none.
 	from string
-	tab  int
+	// playing is whether this device has Now Playing to go back to, read afresh for each frame
+	// (libraryViewNow): the bar then has a button for it.
+	playing bool
+	tab     int
 	// audiobookSort is the audiobooks' order: by author, title or newest (musicassistant.AudiobookByAuthor ...).
 	audiobookSort int
 	// roots are the tabs as they were left, and stack the pages opened from the one shown, the last on
@@ -359,7 +365,7 @@ const libSearchLimit = 12
 var libWords = map[string][]string{
 	"": {"Artists", "Albums", "Playlists", "Tracks", "Radio", "Search", "Podcasts", "Audiobooks", "Favorites", "Recent", "Queue", "Browse", "Back", "Play", "Shuffle", "Done",
 		"Loading…", "Nothing here yet",
-		"Set up the music library on the setup page (Sound & Voice, Music Assistant) to browse it here.",
+		"Set up the music library on the setup page (Sound, Music Assistant) to browse it here.",
 		"No player found: browse only", "Top tracks", "Tap to search",
 		"Search the music library", "No results", "Library",
 		"From your saved tracks", "No stations saved in Music Assistant", "Search stations", "Save music in Music Assistant, or search for it here.",
@@ -368,7 +374,7 @@ var libWords = map[string][]string{
 		"Continue listening", "%d parts", "Read by %s", "Details"},
 	"ja": {"アーティスト", "アルバム", "プレイリスト", "曲", "ラジオ", "検索", "ポッドキャスト", "オーディオブック", "お気に入り", "最近再生", "キュー", "フォルダ", "戻る", "再生", "シャッフル", "完了",
 		"読み込み中…", "まだ何もありません",
-		"ここで閲覧するには、設定ページ（Sound & Voice、Music Assistant）で音楽ライブラリを設定してください。",
+		"ここで閲覧するには、設定ページ（Sound、Music Assistant）で音楽ライブラリを設定してください。",
 		"Music Assistantのプレーヤーがありません（閲覧のみ）", "人気曲", "タップして検索",
 		"音楽ライブラリを検索", "見つかりません", "ライブラリ",
 		"保存した曲から", "Music Assistantに保存された局はありません", "局を検索", "Music Assistantに音楽を保存するか、ここで検索してください。",
@@ -377,7 +383,7 @@ var libWords = map[string][]string{
 		"続きを聴く", "%d 部", "朗読：%s", "詳細"},
 	"de": {"Interpreten", "Alben", "Playlists", "Titel", "Radio", "Suche", "Podcasts", "Hörbücher", "Favoriten", "Zuletzt gehört", "Warteschlange", "Ordner", "Zurück", "Abspielen", "Zufall", "Fertig",
 		"Lädt …", "Hier ist noch nichts",
-		"Richte die Musikbibliothek auf der Einrichtungsseite ein (Sound & Voice, Music Assistant), um sie hier zu durchsuchen.",
+		"Richte die Musikbibliothek auf der Einrichtungsseite ein (Sound, Music Assistant), um sie hier zu durchsuchen.",
 		"Kein Music-Assistant-Player zum Abspielen: nur ansehen", "Top-Titel", "Tippen zum Suchen",
 		"Musikbibliothek durchsuchen", "Keine Treffer", "Bibliothek",
 		"Aus deinen gespeicherten Titeln", "Keine Sender in Music Assistant gespeichert", "Sender suchen", "Speichere Musik in Music Assistant oder suche sie hier.",
@@ -386,7 +392,7 @@ var libWords = map[string][]string{
 		"Weiterhören", "%d Teile", "Gelesen von %s", "Details"},
 	"es": {"Artistas", "Álbumes", "Listas", "Canciones", "Radio", "Buscar", "Podcasts", "Audiolibros", "Favoritos", "Recientes", "Cola", "Carpetas", "Atrás", "Reproducir", "Aleatorio", "Listo",
 		"Cargando…", "Aún no hay nada",
-		"Configura la biblioteca de música en la página de configuración (Sound & Voice, Music Assistant) para explorarla aquí.",
+		"Configura la biblioteca de música en la página de configuración (Sound, Music Assistant) para explorarla aquí.",
 		"No hay reproductor de Music Assistant: solo explorar", "Canciones populares", "Toca para buscar",
 		"Buscar en la biblioteca", "Sin resultados", "Biblioteca",
 		"De tus canciones guardadas", "No hay emisoras guardadas en Music Assistant", "Buscar emisoras", "Guarda música en Music Assistant o búscala aquí.",
@@ -395,7 +401,7 @@ var libWords = map[string][]string{
 		"Seguir escuchando", "%d partes", "Narrado por %s", "Detalles"},
 	"fr": {"Artistes", "Albums", "Playlists", "Titres", "Radio", "Recherche", "Podcasts", "Livres audio", "Favoris", "Récents", "File d'attente", "Dossiers", "Retour", "Écouter", "Aléatoire", "OK",
 		"Chargement…", "Rien pour l'instant",
-		"Configurez la bibliothèque musicale sur la page de configuration (Sound & Voice, Music Assistant) pour la parcourir ici.",
+		"Configurez la bibliothèque musicale sur la page de configuration (Sound, Music Assistant) pour la parcourir ici.",
 		"Aucun lecteur Music Assistant : consultation seulement", "Titres populaires", "Touchez pour chercher",
 		"Chercher dans la bibliothèque", "Aucun résultat", "Bibliothèque",
 		"D'après vos titres enregistrés", "Aucune station enregistrée dans Music Assistant", "Chercher des stations", "Enregistrez de la musique dans Music Assistant, ou cherchez-la ici.",
@@ -404,7 +410,7 @@ var libWords = map[string][]string{
 		"Reprendre l'écoute", "%d parties", "Lu par %s", "Détails"},
 	"it": {"Artisti", "Album", "Playlist", "Brani", "Radio", "Cerca", "Podcast", "Audiolibri", "Preferiti", "Recenti", "Coda", "Cartelle", "Indietro", "Riproduci", "Casuale", "Fatto",
 		"Caricamento…", "Ancora niente qui",
-		"Configura la libreria musicale nella pagina di configurazione (Sound & Voice, Music Assistant) per sfogliarla qui.",
+		"Configura la libreria musicale nella pagina di configurazione (Sound, Music Assistant) per sfogliarla qui.",
 		"Nessun lettore Music Assistant: solo consultazione", "Brani più ascoltati", "Tocca per cercare",
 		"Cerca nella libreria", "Nessun risultato", "Libreria",
 		"Dai tuoi brani salvati", "Nessuna stazione salvata in Music Assistant", "Cerca stazioni", "Salva musica in Music Assistant o cercala qui.",
@@ -413,7 +419,7 @@ var libWords = map[string][]string{
 		"Continua ad ascoltare", "%d parti", "Letto da %s", "Dettagli"},
 	"pt": {"Artistas", "Álbuns", "Playlists", "Faixas", "Rádio", "Buscar", "Podcasts", "Audiolivros", "Favoritos", "Recentes", "Fila", "Pastas", "Voltar", "Tocar", "Aleatório", "Pronto",
 		"Carregando…", "Nada aqui ainda",
-		"Configure a biblioteca de música na página de configuração (Sound & Voice, Music Assistant) para navegar nela aqui.",
+		"Configure a biblioteca de música na página de configuração (Sound, Music Assistant) para navegar nela aqui.",
 		"Nenhum player do Music Assistant: só navegar", "Mais tocadas", "Toque para buscar",
 		"Buscar na biblioteca", "Nenhum resultado", "Biblioteca",
 		"Das suas faixas salvas", "Nenhuma estação salva no Music Assistant", "Buscar estações", "Salve música no Music Assistant ou busque aqui.",
@@ -422,7 +428,7 @@ var libWords = map[string][]string{
 		"Continuar ouvindo", "%d partes", "Narrado por %s", "Detalhes"},
 	"ru": {"Исполнители", "Альбомы", "Плейлисты", "Треки", "Радио", "Поиск", "Подкасты", "Аудиокниги", "Избранное", "Недавние", "Очередь", "Папки", "Назад", "Играть", "Вперемешку", "Готово",
 		"Загрузка…", "Здесь пока пусто",
-		"Настройте музыкальную библиотеку на странице настройки (Sound & Voice, Music Assistant), чтобы просматривать её здесь.",
+		"Настройте музыкальную библиотеку на странице настройки (Sound, Music Assistant), чтобы просматривать её здесь.",
 		"Нет плеера Music Assistant: только просмотр", "Популярные треки", "Нажмите для поиска",
 		"Поиск в библиотеке", "Ничего не найдено", "Библиотека",
 		"Из сохранённых треков", "В Music Assistant нет сохранённых станций", "Найти станции", "Сохраните музыку в Music Assistant или найдите её здесь.",
@@ -481,11 +487,17 @@ func libWord(i int) string {
 // sheet's own; from a card, target is empty and the player is found for entity, the card's media
 // player, or for this device when the card names none.
 func (d *Display) openLibrary(target, entity string, fromCard bool) {
+	d.openLibraryOn(target, entity, fromCard, libArtists)
+}
+
+// openLibraryOn is openLibrary on tab. The queue tab needs the player's queue, so from a card it is read
+// once the player is found.
+func (d *Display) openLibraryOn(target, entity string, fromCard bool, tab int) {
 	c, set := libClient()
 	// The player and the sheet's entity are Home Assistant entity ids (they can carry a room or a name),
 	// kept out of the log and so out of a diagnostics bundle.
 	slog.Info("dashboard music library", "set", set)
-	l := &librarySheet{opening: libOpenings.Add(1), target: target, finding: fromCard, set: set, base: c.URL, from: entity, lit: -1}
+	l := &librarySheet{opening: libOpenings.Add(1), target: target, finding: fromCard, set: set, base: c.URL, from: entity, lit: -1, tab: tab}
 	for i := range l.roots {
 		l.roots[i] = newLibPage(i, musicassistant.Entry{})
 	}
@@ -505,10 +517,13 @@ func (d *Display) openLibrary(target, entity string, fromCard bool) {
 				}
 			})
 			d.wake()
+			if set && tab == libQueue {
+				d.libLoad(l.roots[tab].id)
+			}
 		}()
 	}
-	if set {
-		d.libLoad(l.roots[libArtists].id)
+	if set && !(fromCard && tab == libQueue) {
+		d.libLoad(l.roots[tab].id)
 	}
 }
 
@@ -536,6 +551,7 @@ func (d *Display) libraryViewNow() *libraryView {
 	}
 	v := &libraryView{sheet: *d.dashLibrary}
 	d.mu.Unlock()
+	v.sheet.playing = d.nowPlaying()
 	if p := v.sheet.current(); p.more && !p.loading && d.libNearEnd() {
 		d.libLoad(p.id)
 	}
@@ -920,6 +936,9 @@ func (d *Display) libraryTap(x, y int) bool {
 		d.mu.Lock()
 		d.dashLibrary = nil
 		d.mu.Unlock()
+	case libPartNowPlaying:
+		// The library and the dashboard under it go, and Now Playing is the idle screen again.
+		d.showMusicPage()
 	case libPartBack:
 		var back int64
 		d.editLibrary(func(n *librarySheet) {
@@ -1026,7 +1045,7 @@ func (d *Display) libraryTap(x, y int) bool {
 			// A chapter plays its book from the top and is then moved to where the chapter starts.
 			d.libPlayChapter(l, p.entry, e, z.index)
 		default:
-			d.libPlayTapped(l, e, kind, false, z.index, libEnqueueReplace)
+			d.libPlayTapped(l, e, kind, false, z.index, libEnqueueReplace, libTapPlaysOn(p, sec, i)...)
 		}
 	}
 	d.wake()
@@ -1288,11 +1307,11 @@ var libLeaveAfter = time.AfterFunc
 // libPlayTapped plays e from a tap, lights what was tapped (lit), and then leaves the library for what
 // is playing (libLeave). A tap that showed nothing was tapped again, and when Music Assistant was slow
 // both plays went through, the first heard for a few seconds before the second replaced it.
-func (d *Display) libPlayTapped(l *librarySheet, e musicassistant.Entry, kind string, shuffle bool, lit int, enqueue string) {
+func (d *Display) libPlayTapped(l *librarySheet, e musicassistant.Entry, kind string, shuffle bool, lit int, enqueue string, rest ...musicassistant.Entry) {
 	if l.target == "" || e.URI == "" {
 		return
 	}
-	d.libPlay(l.target, e, kind, shuffle, enqueue)
+	d.libPlay(l.target, e, kind, shuffle, enqueue, rest...)
 	d.editLibrary(func(n *librarySheet) { n.lit, n.litUntil = lit, time.Now().Add(tapLit) })
 	// Play replaces the queue and leaves the library for what is now playing; queueing more (next, add)
 	// keeps the library up so the owner can go on adding.
@@ -1344,7 +1363,9 @@ func (d *Display) libLeave(target, from string) {
 	slog.Info("dashboard music library leaves", "own", own)
 	switch {
 	case own:
-		// The dashboard goes, and the idle screen is Now Playing as the stream comes.
+		// The dashboard goes, and the idle screen is Now Playing as the stream comes: held up for it
+		// (musicPending), so the clock does not show for the half second to a second the stream takes.
+		d.musicPendingStart(true)
 		d.closeDashboard()
 	case strings.HasPrefix(from, "media_player."):
 		libOpenSheet(d, from)
@@ -1371,18 +1392,23 @@ func nowPlayingLibraryWord() string {
 // reopenLibrary is the Now Playing page's Library button: the dashboard up with the library over it,
 // as the last play on this device left it, on the page and at the place it was; a fresh library on
 // this device's player when there is none to go back to. What moves on by itself (the favorites, what
-// was played lately, the queue) is read afresh if that is what it shows.
-func (d *Display) reopenLibrary() {
+// was played lately, the queue) is read afresh if that is what it shows. With queue it opens on the
+// queue tab, what plays next, in place of where it was left (the Queue button).
+func (d *Display) reopenLibrary(queue bool) {
 	if !d.openDashboard() {
 		return
 	}
 	last := libLast.Load()
 	if last == nil {
-		slog.Info("dashboard music library from now playing", "back", false)
-		d.openLibrary("", "", true)
+		slog.Info("dashboard music library from now playing", "back", false, "queue", queue)
+		if queue {
+			d.openLibraryOn("", "", true, libQueue)
+		} else {
+			d.openLibrary("", "", true)
+		}
 		return
 	}
-	slog.Info("dashboard music library from now playing", "back", true)
+	slog.Info("dashboard music library from now playing", "back", true, "queue", queue)
 	l := *last
 	l.opening = libOpenings.Add(1)
 	l.menu, l.typing, l.drag, l.lit = libMenu{}, false, libDrag{}, -1
@@ -1400,9 +1426,14 @@ func (d *Display) reopenLibrary() {
 	for i := range l.stack {
 		unstick(&l.stack[i])
 	}
+	if queue {
+		// The queue tab, read afresh, as a tap on the tab would.
+		l.tab, l.stack = libQueue, nil
+		l.roots[libQueue].loaded, l.roots[libQueue].sections, l.roots[libQueue].problem, l.roots[libQueue].scroll = false, nil, "", 0
+	}
 	cur := l.current()
 	// How far a book or an episode was listened to has moved on too.
-	id, fresh := cur.id, len(l.stack) == 0 && (l.tab == libFavorites || l.tab == libRecent || l.tab == libQueue) || libListening(cur.what) && cur.loaded
+	id, fresh := cur.id, !queue && len(l.stack) == 0 && (l.tab == libFavorites || l.tab == libRecent || l.tab == libQueue) || libListening(cur.what) && cur.loaded
 	ask := !cur.loaded && (len(l.stack) > 0 || l.tab != libSearch) // a search not yet typed waits
 	libPics.setChanged(d.wake)
 	d.mu.Lock()
@@ -1436,19 +1467,33 @@ const (
 // libEnqueueReplace it replaces what was queued and plays now; libEnqueueNext and libEnqueueAdd leave
 // what is playing and only add to the queue. An artist, album or playlist replacing the queue sets its
 // shuffle first, on or off, so that Play plays it in order after a Shuffle.
-func (d *Display) libPlay(target string, e musicassistant.Entry, kind string, shuffle bool, enqueue string) {
+//
+// rest are the tracks that follow e in the list it was tapped in. With libEnqueueReplace they are queued
+// behind e, which then plays on through them; the shuffle is set off first, as for an album.
+func (d *Display) libPlay(target string, e musicassistant.Entry, kind string, shuffle bool, enqueue string, rest ...musicassistant.Entry) {
 	if target == "" || e.URI == "" {
 		return
 	}
-	slog.Info("dashboard music library play", "uri", e.URI, "type", kind, "shuffle", shuffle, "enqueue", enqueue)
+	if enqueue != libEnqueueReplace {
+		rest = nil
+	}
+	slog.Info("dashboard music library play", "uri", e.URI, "type", kind, "shuffle", shuffle, "enqueue", enqueue, "queued after", len(rest))
 	play := func() {
-		data := map[string]any{"media_id": e.URI, "media_type": kind, "enqueue": enqueue}
+		data := map[string]any{"media_id": any(e.URI), "media_type": kind, "enqueue": enqueue}
+		if len(rest) > 0 {
+			// Home Assistant's play_media takes a list of items, which Music Assistant queues in order.
+			ids := []string{e.URI}
+			for _, r := range rest {
+				ids = append(ids, r.URI)
+			}
+			data["media_id"] = ids
+		}
 		if enqueue == libEnqueueRadio {
 			data["enqueue"], data["radio_mode"] = libEnqueueReplace, true
 		}
 		libTap(dashboard.Action{Entity: target, Service: "music_assistant.play_media", Data: data})
 	}
-	container := kind == "artist" || kind == "album" || kind == "playlist"
+	container := kind == "artist" || kind == "album" || kind == "playlist" || len(rest) > 0
 	// Next and add only append: the queue, and so what is playing, is left as it is, so no putOn and no
 	// shuffle. Only replacing the queue marks what is now on and may shuffle a container first.
 	if enqueue != libEnqueueReplace || !container {
@@ -1459,14 +1504,107 @@ func (d *Display) libPlay(target string, e musicassistant.Entry, kind string, sh
 		return
 	}
 	putOn.Store(target, e.URI)
+	uris := []string{e.URI}
+	for _, r := range rest {
+		uris = append(uris, r.URI)
+	}
 	go func() {
 		if libQueueShuffle(target, shuffle) {
-			play() // Music Assistant has answered, so the shuffle is set before the play is asked for
+			// Music Assistant has answered, so the shuffle is set before the play is asked for. The play
+			// goes to it too, saying shuffled or not: it switches the shuffle off again for an album
+			// otherwise (#762). Home Assistant's play_media has no way to say it.
+			if !libQueuePlay(target, uris, shuffle) {
+				play()
+			}
 			return
 		}
 		libTap(dashboard.Action{Entity: target, Service: "media_player.shuffle_set", Data: map[string]any{"shuffle": shuffle}})
 		libAfter(libShuffleFirst, play)
 	}()
+}
+
+// libPlayListMax is how many tracks a tap on one plays on through, itself and those after it.
+const libPlayListMax = 100
+
+// libTapPlaysOn is what a tap on track i of section sec of p queues behind it. A track tapped in a list
+// plays on through the rest of the list. A search hit plays alone, and so does a favorite: the
+// Favorites tab is a row of each kind, not a list someone put in order, and a play-through would also
+// turn shuffle off, where a tap on one favorite song has always left it as it was.
+func libTapPlaysOn(p *libPage, sec, i int) []musicassistant.Entry {
+	if p.what == libSearch || p.what == libFavorites || sec < 0 || sec >= len(p.sections) {
+		return nil
+	}
+	return libTracksAfter(p.sections[sec], i)
+}
+
+// libTracksAfter is the tracks that follow item i of section s, to be queued behind it when it is
+// tapped: only in a list of tracks, and no more than libPlayListMax-1 of them.
+func libTracksAfter(s libSection, i int) []musicassistant.Entry {
+	if s.show != libShowTracks || s.kind != "track" || i < 0 || i >= len(s.entries) {
+		return nil
+	}
+	var rest []musicassistant.Entry
+	for _, e := range s.entries[i+1:] {
+		if len(rest) == libPlayListMax-1 {
+			break
+		}
+		if e.URI != "" && libEntryType(e, s.kind) == "track" {
+			rest = append(rest, e)
+		}
+	}
+	return rest
+}
+
+// libQueuePlay plays uris on target's queue through Music Assistant's own API, shuffled or in order,
+// and says whether Home Assistant's play_media is to be left alone: Music Assistant played them, or may
+// have. A play that timed out after it was sent may well have been taken, Music Assistant only slow to
+// answer, and Home Assistant's play on top of it would play everything again, and in order, whatever
+// the shuffle. Anything else (a refusal, no connection, a connection that timed out before the play
+// went) is left for Home Assistant to try.
+func libQueuePlay(target string, uris []string, shuffle bool) bool {
+	c, set := libClient()
+	if !set {
+		return false
+	}
+	q := libQueueOf(target)
+	if q == "" {
+		return false
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), libQueueWait)
+	defer cancel()
+	var sent atomic.Bool
+	ctx = httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
+		WroteRequest: func(i httptrace.WroteRequestInfo) {
+			if i.Err == nil {
+				sent.Store(true)
+			}
+		},
+	})
+	if err := c.PlayShuffled(ctx, q, uris, shuffle); err != nil {
+		if libTakenAsPlayed(err, sent.Load()) {
+			slog.Warn("dashboard music library play: sent, and no answer in time, taken as played", "err", err)
+			return true
+		}
+		slog.Warn("dashboard music library play", "err", err, "sent", sent.Load())
+		return false
+	}
+	return true
+}
+
+// libQueueWait is how long a play through Music Assistant's API is waited for. A variable for tests.
+var libQueueWait = 10 * time.Second
+
+// libTakenAsPlayed is whether a play that failed with err may have been taken: it timed out after the
+// request was written whole (sent). A timeout connecting, or any other failure, is no play.
+func libTakenAsPlayed(err error, sent bool) bool {
+	if !sent {
+		return false
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	var ne net.Error
+	return errors.As(err, &ne) && ne.Timeout()
 }
 
 // libQueueShuffle sets the shuffle of target's queue through Music Assistant's own API, and says
@@ -1495,6 +1633,9 @@ func libQueueShuffle(target string, on bool) bool {
 func (d *Display) libraryKey(k string) {
 	var search int64
 	d.editLibrary(func(n *librarySheet) {
+		if !n.typing {
+			return
+		}
 		switch k {
 		case "":
 		case "shift":
@@ -1535,20 +1676,64 @@ func (d *Display) libraryKey(k string) {
 	d.wake()
 }
 
-// tileAction does what a tile's card says. A card that navigates to dashboard.LibraryPath opens the
-// music library, to play on the card's media player when it names one.
+// tileAction does what a tile's card says. A card that navigates to dashboard.AlarmsPath opens the
+// alarms (#651). One that navigates to dashboard.WeatherPath or dashboard.RadarPath opens the forecast
+// or the rain map (#772), unless this device is set to no weather, as the weather_show action refuses
+// there. A finger on the dashboard means its screen is already lit, so nothing is lit for it; on the
+// dashboard a tap on the night light opened (dashNight), the page is held over the night as one Home
+// Assistant asks for is (askedAtNight), at the night light's level, or the red night clock would take
+// its place and the tap would seem to close the dashboard. One that navigates to dashboard.LibraryPath opens the music library, to play on the
+// card's media player when it names one; while this device is playing and the card is for its own
+// player, it opens Now Playing instead, which has the library's button.
 func (d *Display) tileAction(t *dashTile) {
 	a := *t.action
+	if a.View == dashboard.AlarmsPath {
+		d.OpenSheet("alarms")
+		return
+	}
+	if a.View == dashboard.WeatherPath || a.View == dashboard.RadarPath {
+		if config.Get().Home.WeatherEntity() != "" {
+			slog.Info("dashboard weather tile", "radar", a.View == dashboard.RadarPath)
+			d.ShowWeather(a.View == dashboard.RadarPath)
+			d.askedAtNight(time.Now())
+		}
+		return
+	}
 	if a.View == dashboard.LibraryPath {
 		entity := a.Entity
 		if entity == "" {
 			entity = t.entity
 		}
-		d.openLibrary("", entity, true)
+		if !d.nowPlaying() {
+			d.openLibrary("", entity, true)
+			return
+		}
+		// Whether the card's player is this device's is a question for Home Assistant.
+		go func() {
+			if tileMusicIsOwn(entity) && d.nowPlaying() {
+				slog.Info("dashboard music tile: now playing")
+				d.showMusicPage()
+				return
+			}
+			d.openLibrary("", entity, true)
+		}()
 		return
 	}
-	dashboard.Get().Tap(a)
+	tileTap(a)
 }
+
+// tileMusicIsOwn is whether the music library card for entity plays on this device: its player is the
+// one for this device. It asks Home Assistant; a variable for the tests.
+var tileMusicIsOwn = func(entity string) bool {
+	if entity == "" {
+		return true // a card naming no player plays on this device's own
+	}
+	t := libFindPlayer(entity)
+	return t != "" && libIsOwn(t)
+}
+
+// tileTap sends a tile's action; a variable for the tests.
+var tileTap = func(a dashboard.Action) { dashboard.Get().Tap(a) }
 
 // libraryUp is whether the music library is up.
 func (d *Display) libraryUp() bool {

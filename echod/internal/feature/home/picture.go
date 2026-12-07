@@ -15,6 +15,7 @@ import (
 
 	"github.com/HuskerMinion/techo5/echod/internal/feature/video"
 	"github.com/HuskerMinion/techo5/echod/internal/lib/hass"
+	"github.com/HuskerMinion/techo5/echod/internal/lib/redact"
 )
 
 // Pictures for a notification (feature/notify): the camera page, with the notification's words over
@@ -82,15 +83,15 @@ func CheckPicture(src string) error {
 }
 
 // ShowPicture puts a notification's picture up for d, with its words. sound is a camera's audio as
-// home_show_camera_sound takes it: "on" or "off" for this view, anything else for the device's own
-// Camera sound setting. A still has no audio, so it ignores sound.
+// home_show_camera_sound takes it: "on", "off" or "muted" for this view, anything else for the
+// device's own Camera sound setting. A still has no audio, so it ignores sound.
 func (f *Feature) ShowPicture(src string, c Caption, d time.Duration, sound string) error {
 	live, path, err := pictureSource(src)
 	if err != nil {
 		return err
 	}
 	if live {
-		f.showCameraCaptioned(src, d, ParseOnOff(sound, CameraSound()), &c)
+		f.showCameraCaptioned(src, d, parseCameraSound(sound, CameraSound()), &c)
 		return nil
 	}
 	f.mu.Lock()
@@ -276,7 +277,7 @@ func (f *Feature) fetchStill(ctx context.Context, src, path, id string) {
 		// fetch's error repeats the address - not always as it was given, since Home Assistant's own
 		// full address is fetched as a path - so every query and login in the error comes off before
 		// it goes on the screen or into the log.
-		err = errors.New(redactError(err.Error()))
+		err = errors.New(redact.URLSecrets(redactError(err.Error()))) // and as the camera page's are (cameraTrouble)
 	}
 	f.mu.Lock()
 	if f.viewIsUp(src) && f.cam.Caption != nil && f.cam.Caption.ID == id {

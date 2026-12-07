@@ -17,6 +17,48 @@ func Solid(c Color) []Color {
 	return out
 }
 
+const (
+	// quietScale is the linear PWM factor applied to status animations during quiet hours (techo5-dot#83):
+	// soft enough for a dark bedroom without lighting the walls, bright enough to see the Dot heard you.
+	quietScale = 0.15
+
+	// quietMinPeak matches babymon's Dimmest {10, 5, 0}: frames already at or below this peak are left as
+	// they are, and dimmed status animations never drop a lit frame's peak below it.
+	quietMinPeak = 10
+)
+
+// dimSegments scales a ring frame down for quiet hours while keeping dark segments dark, preserving hue
+// ratios across segments, and leaving already-minimal indicators at or below quietMinPeak untouched.
+func dimSegments(in []Color) []Color {
+	var peak uint8
+	for _, c := range in {
+		peak = max(peak, c.R, c.G, c.B)
+	}
+	if peak <= quietMinPeak {
+		return in
+	}
+	f := max(float64(quietMinPeak), float64(peak)*quietScale) / float64(peak)
+	out := make([]Color, len(in))
+	for i, c := range in {
+		if c == (Color{}) {
+			continue
+		}
+		d := scale(c, f)
+		if d == (Color{}) {
+			switch {
+			case c.R >= c.G && c.R >= c.B:
+				d.R = 1
+			case c.G >= c.B:
+				d.G = 1
+			default:
+				d.B = 1
+			}
+		}
+		out[i] = d
+	}
+	return out
+}
+
 // Arc lights a clockwise fraction of the ring, from 0 to 1, dimming the leading segment by
 // whatever is left over. Twelve segments cannot show thirty volume steps, so the partial
 // segment is what makes each step visible — the same trick Amazon's firmware used.
@@ -95,4 +137,53 @@ func hue(h float64) Color {
 	default:
 		return Color{R: 255, G: 0, B: ramp(6 - x)}
 	}
+}
+
+// toHSV is a color's hue (0-1 round the wheel), saturation and value (each 0-1).
+func toHSV(c Color) (h, s, v float64) {
+	r, g, b := float64(c.R)/255, float64(c.G)/255, float64(c.B)/255
+	hi, lo := math.Max(r, math.Max(g, b)), math.Min(r, math.Min(g, b))
+	v = hi
+	d := hi - lo
+	if hi > 0 {
+		s = d / hi
+	}
+	if d == 0 {
+		return 0, s, v
+	}
+	switch hi {
+	case r:
+		h = math.Mod((g-b)/d, 6)
+	case g:
+		h = (b-r)/d + 2
+	default:
+		h = (r-g)/d + 4
+	}
+	return math.Mod(h/6+1, 1), s, v
+}
+
+// fromHSV is toHSV's inverse.
+func fromHSV(h, s, v float64) Color {
+	h = math.Mod(math.Mod(h, 1)+1, 1) * 6
+	s, v = math.Max(0, math.Min(1, s)), math.Max(0, math.Min(1, v))
+	c := v * s
+	x := c * (1 - math.Abs(math.Mod(h, 2)-1))
+	var r, g, b float64
+	switch int(h) {
+	case 0:
+		r, g = c, x
+	case 1:
+		r, g = x, c
+	case 2:
+		g, b = c, x
+	case 3:
+		g, b = x, c
+	case 4:
+		r, b = x, c
+	default:
+		r, b = c, x
+	}
+	m := v - c
+	to := func(f float64) byte { return byte(math.Round((f + m) * 255)) }
+	return Color{R: to(r), G: to(g), B: to(b)}
 }

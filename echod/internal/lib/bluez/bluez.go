@@ -17,6 +17,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/godbus/dbus/v5"
 
@@ -24,15 +25,16 @@ import (
 )
 
 const (
-	service     = "org.bluez"
-	adapterIfc  = "org.bluez.Adapter1"
-	deviceIfc   = "org.bluez.Device1"
-	playerIfc   = "org.bluez.MediaPlayer1"
-	controlIfc  = "org.bluez.MediaControl1"
-	agentIfc    = "org.bluez.Agent1"
-	agentMgrIfc = "org.bluez.AgentManager1"
-	propsIfc    = "org.freedesktop.DBus.Properties"
-	objMgrIfc   = "org.freedesktop.DBus.ObjectManager"
+	service      = "org.bluez"
+	adapterIfc   = "org.bluez.Adapter1"
+	deviceIfc    = "org.bluez.Device1"
+	playerIfc    = "org.bluez.MediaPlayer1"
+	controlIfc   = "org.bluez.MediaControl1"
+	transportIfc = "org.bluez.MediaTransport1"
+	agentIfc     = "org.bluez.Agent1"
+	agentMgrIfc  = "org.bluez.AgentManager1"
+	propsIfc     = "org.freedesktop.DBus.Properties"
+	objMgrIfc    = "org.freedesktop.DBus.ObjectManager"
 
 	agentPath = dbus.ObjectPath("/org/techo5/agent")
 
@@ -40,6 +42,9 @@ const (
 	AudioSink = "0000110b-0000-1000-8000-00805f9b34fb"
 	// AudioSource is the A2DP source service class: something that sends audio, a phone.
 	AudioSource = "0000110a-0000-1000-8000-00805f9b34fb"
+	// HIDClassic and HIDOverGATT are the classic Bluetooth HID and BLE HOGP service classes.
+	HIDClassic  = "00001124-0000-1000-8000-00805f9b34fb"
+	HIDOverGATT = "00001812-0000-1000-8000-00805f9b34fb"
 )
 
 // SystemBus is where bluetoothd is. Set from the environment if it is somewhere else.
@@ -67,6 +72,7 @@ type Device struct {
 	Trusted     bool
 	Connected   bool
 	AudioSink   bool // offers A2DP sink: earbuds, a speaker
+	HID         bool // offers classic HID or BLE HOGP: a game controller or keyboard
 
 	// What the last advertisement carried, for the proxy.
 	UUIDs            []string
@@ -92,6 +98,10 @@ type Adapter struct {
 	// playing or not. Listeners must not block.
 	PlayerChanged hook.Hook[PlayerStatus]
 
+	// TrackChanged fires when the song a device's AVRCP player says it is on changes, or what it is
+	// doing with it: its Track, Status or Position (PlayerTrack). Listeners must not block.
+	TrackChanged hook.Hook[PlayerTrack]
+
 	// Returned fires when bluetoothd puts the adapter back at its path: a new hci0 under the same name,
 	// as a bridge that restarted brings up (techo5-lib.sh t5_bt_again). What was set on the controller
 	// before, rather than kept by bluetoothd, is gone. Listeners must not block.
@@ -101,10 +111,12 @@ type Adapter struct {
 	devices map[dbus.ObjectPath]*Device
 	// players is the AVRCP side of what bluetoothd exports, as GetManagedObjects gives it but only
 	// that: each device's MediaControl1 with the Player it names, and each MediaPlayer1. A player's
-	// Status is followed only for the player Control would ask (playerOf).
+	// Status is followed only for the player Control would ask (playerOf), and so is its song.
 	players map[dbus.ObjectPath]map[string]map[string]dbus.Variant
-	agent   *agent
-	stop    func()
+	// songs is each device's song as TrackChanged last gave it (songChangedLocked).
+	songs map[dbus.ObjectPath]PlayerTrack
+	agent *agent
+	stop  func()
 }
 
 // Open connects to bluetoothd and takes the first adapter. It fails while bluetoothd or the
@@ -161,11 +173,18 @@ func (a *Adapter) load() error {
 		}
 		addPlayers(a.players, path, ifcs)
 	}
+	a.songs = map[dbus.ObjectPath]PlayerTrack{}
+	for path := range a.devices {
+		if t := songOf(a.players, path); t.Player != "" {
+			t.PositionSaid = true // read just now, with the rest
+			a.songs[path] = t
+		}
+	}
 	return nil
 }
 
-// addPlayers keeps in players what of path's interfaces ifcs playerOf looks at: a MediaControl1's
-// Player, and a MediaPlayer1 being there.
+// addPlayers keeps in players what of path's interfaces ifcs playerOf looks at, a MediaControl1's
+// Player and a MediaPlayer1 being there, and what songOf reads of the MediaPlayer1.
 func addPlayers(players map[dbus.ObjectPath]map[string]map[string]dbus.Variant, path dbus.ObjectPath, ifcs map[string]map[string]dbus.Variant) {
 	for _, ifc := range []string{controlIfc, playerIfc} {
 		props, ok := ifcs[ifc]
@@ -178,6 +197,13 @@ func addPlayers(players map[dbus.ObjectPath]map[string]map[string]dbus.Variant, 
 		kept := map[string]dbus.Variant{}
 		if v, ok := props["Player"]; ok && ifc == controlIfc {
 			kept["Player"] = v
+		}
+		if ifc == playerIfc {
+			for _, k := range songProps {
+				if v, ok := props[k]; ok {
+					kept[k] = v
+				}
+			}
 		}
 		players[path][ifc] = kept
 	}
@@ -222,6 +248,7 @@ func (d *Device) update(props map[string]dbus.Variant) {
 			}
 		case "Icon":
 			d.Icon, _ = v.Value().(string)
+			d.refreshHID()
 		case "RSSI":
 			d.RSSI, _ = v.Value().(int16)
 		case "Paired":
@@ -239,9 +266,33 @@ func (d *Device) update(props map[string]dbus.Variant) {
 						d.AudioSink = true
 					}
 				}
+				d.refreshHID()
 			}
 		}
 	}
+}
+
+func (d *Device) refreshHID() {
+	switch d.Icon {
+	case "input-gaming", "input-keyboard", "input-tablet":
+		d.HID = true
+		return
+	}
+	for _, u := range d.UUIDs {
+		if strings.EqualFold(u, HIDClassic) || strings.EqualFold(u, HIDOverGATT) {
+			d.HID = true
+			return
+		}
+	}
+	d.HID = false
+}
+
+// InputKind classifies an HID device as "keyboard" or "gamepad".
+func (d Device) InputKind() string {
+	if d.Icon == "input-keyboard" {
+		return "keyboard"
+	}
+	return "gamepad"
 }
 
 // watch follows device changes so Devices stays current without polling.
@@ -361,6 +412,35 @@ func playerOf(objs map[dbus.ObjectPath]map[string]map[string]dbus.Variant, devic
 	return dbus.ObjectPath(players[0]), true
 }
 
+// AbsoluteVolume reports whether bluetoothd can set device's own volume over AVRCP (absolute
+// volume): one of its audio transports has a Volume. BlueZ shows a transport's Volume only once the
+// remote has said over AVRCP that it takes one, which can be a few seconds after its audio comes up,
+// and never for a speaker that does not.
+func (a *Adapter) AbsoluteVolume(device dbus.ObjectPath) (bool, error) {
+	var objs map[dbus.ObjectPath]map[string]map[string]dbus.Variant
+	if err := a.conn.Object(service, "/").Call(objMgrIfc+".GetManagedObjects", 0).Store(&objs); err != nil {
+		return false, err
+	}
+	return transportVolume(objs, device), nil
+}
+
+// transportVolume is whether any of device's MediaTransport1 objects in objs has a Volume.
+func transportVolume(objs map[dbus.ObjectPath]map[string]map[string]dbus.Variant, device dbus.ObjectPath) bool {
+	for path, ifcs := range objs {
+		props, ok := ifcs[transportIfc]
+		if !ok {
+			continue
+		}
+		if dev, _ := props["Device"].Value().(dbus.ObjectPath); dev != device && deviceOf(path) != device {
+			continue
+		}
+		if _, ok := props["Volume"]; ok {
+			return true
+		}
+	}
+	return false
+}
+
 // advertOnly is a change that is only a device heard again: its signal strength or what it
 // advertises. Bluetooth sensors send these many times a second without anything about the device as
 // a connection changing, so they go to Advertised alone and not to Changed.
@@ -376,14 +456,15 @@ func advertOnly(props map[string]dbus.Variant) bool {
 }
 
 func (a *Adapter) signal(s *dbus.Signal) {
-	if st, ok := playerStatus(s); ok {
-		if a.addressed(st) {
-			a.PlayerChanged.Emit(st)
+	if s.Name == propsIfc+".PropertiesChanged" && len(s.Body) >= 2 {
+		if ifc, _ := s.Body[0].(string); ifc == playerIfc {
+			a.playerChanged(s)
+			return
 		}
-		return
 	}
 	changed, returned := false, false
 	var heard *Device
+	var songs []PlayerTrack
 	a.mu.Lock()
 	switch s.Name {
 	case objMgrIfc + ".InterfacesAdded":
@@ -394,6 +475,12 @@ func (a *Adapter) signal(s *dbus.Signal) {
 				returned = true
 			}
 			addPlayers(a.players, path, ifcs)
+			if _, ok := ifcs[playerIfc]; ok || ifcs[controlIfc] != nil {
+				_, said := ifcs[playerIfc]["Position"]
+				if t, ok := a.songChangedLocked(deviceOf(path), said); ok {
+					songs = append(songs, t)
+				}
+			}
 			if props, ok := ifcs[deviceIfc]; ok {
 				a.devices[path] = deviceFrom(path, props)
 				changed = true
@@ -408,12 +495,16 @@ func (a *Adapter) signal(s *dbus.Signal) {
 			for _, i := range ifcs {
 				if i == deviceIfc {
 					delete(a.devices, path)
+					delete(a.songs, path)
 					changed = true
 				}
 				if i == controlIfc || i == playerIfc {
 					delete(a.players[path], i)
 					if len(a.players[path]) == 0 {
 						delete(a.players, path)
+					}
+					if t, ok := a.songChangedLocked(deviceOf(path), false); ok {
+						songs = append(songs, t)
 					}
 				}
 			}
@@ -422,6 +513,9 @@ func (a *Adapter) signal(s *dbus.Signal) {
 		if len(s.Body) >= 2 {
 			if ifc, _ := s.Body[0].(string); ifc == controlIfc {
 				a.controlChanged(s)
+				if t, ok := a.songChangedLocked(s.Path, false); ok {
+					songs = append(songs, t)
+				}
 			}
 			if ifc, _ := s.Body[0].(string); ifc == deviceIfc {
 				if d, ok := a.devices[s.Path]; ok {
@@ -448,6 +542,9 @@ func (a *Adapter) signal(s *dbus.Signal) {
 	}
 	if heard != nil {
 		a.Advertised.Emit(*heard)
+	}
+	for _, t := range songs {
+		a.TrackChanged.Emit(t)
 	}
 }
 
@@ -590,6 +687,28 @@ func (a *Adapter) Pairing(on bool) error {
 	return a.set("Discoverable", on)
 }
 
+// SetPairable sets whether the adapter bonds, and says what it was so the caller can put it back. Off,
+// a pairing the device starts itself still completes, but the kernel answers it as "no bonding" and
+// keeps no key: a peer that asked for a bond can then drop the link (the Echo Wall Clock, techo5#511).
+// The agent still refuses pairings nobody asked for, so on for one attempt lets in only that one.
+func (a *Adapter) SetPairable(on bool) (was bool, err error) {
+	if v, err := a.get("Pairable"); err == nil {
+		was, _ = v.Value().(bool)
+	}
+	return was, a.set("Pairable", on)
+}
+
+// Discoverable is whether the adapter is findable now: Bluetooth audio's pairing mode makes it so
+// (Pairing), and a pairing the device starts itself does not.
+func (a *Adapter) Discoverable() bool {
+	v, err := a.get("Discoverable")
+	if err != nil {
+		return false
+	}
+	on, _ := v.Value().(bool)
+	return on
+}
+
 // Discover starts or stops looking for devices. Scanning shares the antenna with Wi-Fi, so it is
 // only on while someone is pairing.
 func (a *Adapter) Discover(on bool) error {
@@ -619,17 +738,86 @@ func (a *Adapter) device(address string) (dbus.BusObject, error) {
 	return a.conn.Object(service, d.Path), nil
 }
 
-// Pair bonds with a device; bluetoothd asks the agent to confirm, which it does.
+// Pair bonds with a device; bluetoothd asks the agent to confirm, which it does. A speaker that
+// pairs with a fixed PIN and refuses 0000 is tried with the other common ones (pairWithPINs).
+//
+// The device is trusted before the first try. A device bluetoothd only knows from discovery is
+// "temporary", and when a pairing with it fails bluetoothd makes it temporary again and removes it
+// at once (BlueZ 5.86 device_bonding_complete and connect_failed_callback) unless it is paired or
+// trusted: the next PIN's Pair then went to an object that was gone (techo5-dot#56). A pairing that
+// fails in the end takes that trust back and forgets the device, as bluetoothd would have.
 func (a *Adapter) Pair(ctx context.Context, address string) error {
-	o, err := a.device(address)
-	if err != nil {
-		return err
+	d, ok := a.Device(address)
+	if !ok {
+		return fmt.Errorf("bluez: no device %s", address)
 	}
-	err = o.CallWithContext(ctx, deviceIfc+".Pair", 0).Err
-	if err != nil && strings.Contains(err.Error(), "AlreadyExists") {
-		return nil
+	o := a.conn.Object(service, d.Path)
+	trust := func() {
+		if d.Trusted {
+			return
+		}
+		if err := o.Call(propsIfc+".Set", 0, deviceIfc, "Trusted", dbus.MakeVariant(true)).Err; err != nil {
+			slog.Debug("bluetooth: trusting before pairing", "device", address, "err", err)
+		}
+	}
+	trust()
+	err := pairWithPINs(ctx, o.Path(), func() error {
+		return o.CallWithContext(ctx, deviceIfc+".Pair", 0).Err
+	}, func(ctx context.Context) bool {
+		if !waitDevice(ctx, o, deviceBackTimeout) {
+			return false
+		}
+		trust() // a new object, temporary again
+		return true
+	})
+	if err != nil && !d.Trusted {
+		a.untrustUnpaired(o)
 	}
 	return err
+}
+
+// deviceBackTimeout is how long a speaker bluetoothd dropped after a refused PIN is waited for: a
+// speaker still in pairing mode answers the next inquiry, a few seconds away.
+var deviceBackTimeout = 15 * time.Second
+
+// waitDevice waits up to d for the device's object to be on the bus again. bluetoothd is asked, not
+// the list: the list may still hold the device until the InterfacesRemoved signal is in, and the
+// object's path is the same when discovery finds the device again (dev_ and its address).
+func waitDevice(ctx context.Context, o dbus.BusObject, d time.Duration) bool {
+	ctx, cancel := context.WithTimeout(ctx, d)
+	defer cancel()
+	for {
+		var v dbus.Variant
+		if o.CallWithContext(ctx, propsIfc+".Get", 0, deviceIfc, "Address").Store(&v) == nil {
+			return true
+		}
+		select {
+		case <-ctx.Done():
+			return false
+		case <-time.After(200 * time.Millisecond):
+		}
+	}
+}
+
+// untrustUnpaired undoes Pair's trust when the pairing failed. Paired is asked of bluetoothd rather
+// than read from the list: a pairing can be reported failed after the bond was made (the wall clock
+// sees this), and the signal saying so may not be in yet. A device that is paired after all keeps
+// its trust; one that is not is removed, which is what bluetoothd does with a device found by
+// discovery that failed to pair, and what it no longer does once trusted.
+func (a *Adapter) untrustUnpaired(o dbus.BusObject) {
+	var v dbus.Variant
+	if err := o.Call(propsIfc+".Get", 0, deviceIfc, "Paired").Store(&v); err != nil {
+		return // gone already
+	}
+	if paired, _ := v.Value().(bool); paired {
+		return
+	}
+	if err := o.Call(propsIfc+".Set", 0, deviceIfc, "Trusted", dbus.MakeVariant(false)).Err; err != nil {
+		slog.Debug("bluetooth: untrusting after a failed pairing", "err", err)
+	}
+	if err := a.obj.Call(adapterIfc+".RemoveDevice", 0, o.Path()).Err; err != nil {
+		slog.Debug("bluetooth: forgetting after a failed pairing", "err", err)
+	}
 }
 
 // Trust lets the device connect on its own later, which earbuds do when they come out of the case.
@@ -696,6 +884,29 @@ func (a *Adapter) RegisterAgent(pairing func() bool, paired func(path string), c
 	return nil
 }
 
+// SetHIDAgent configures which remote D-Bus paths may authorize HID profiles (controllers and
+// keyboards explicitly paired on this device, never phones), gates incoming pairing requests against
+// unchosen HID devices, and receives any passkey or PIN that must be typed on a pairing keyboard.
+func (a *Adapter) SetHIDAgent(hidAllowed, incomingAllowed func(path string) bool, typeCode func(path, code string)) {
+	if a.agent != nil {
+		a.agent.mu.Lock()
+		a.agent.hidAllowed = hidAllowed
+		a.agent.incomingAllowed = incomingAllowed
+		a.agent.typeCode = typeCode
+		a.agent.mu.Unlock()
+	}
+}
+
+// DisconnectProfile drops a single Bluetooth profile UUID on address (for example disconnecting an
+// unauthorized HID profile from a paired phone while leaving audio alone).
+func (a *Adapter) DisconnectProfile(address, uuid string) error {
+	d, ok := a.Device(address)
+	if !ok {
+		return nil
+	}
+	return a.conn.Object(service, d.Path).Call(deviceIfc+".DisconnectProfile", 0, uuid).Err
+}
+
 // proxied is the devices Home Assistant has asked the Bluetooth proxy to pair, by object path. The
 // agent says yes to their pairing even outside pairing mode: it was asked for, from Home Assistant.
 var proxied = struct {
@@ -755,9 +966,19 @@ func AllowPairing(path dbus.ObjectPath) (done func()) {
 
 // agent is org.bluez.Agent1. Methods return *dbus.Error; nil is yes.
 type agent struct {
-	pairing func() bool
-	paired  func(path string)
-	code    func(path, code string)
+	mu              sync.Mutex
+	pairing         func() bool
+	paired          func(path string)
+	code            func(path, code string)
+	hidAllowed      func(path string) bool
+	incomingAllowed func(path string) bool
+	typeCode        func(path, code string)
+}
+
+func (g *agent) callbacks() (hidAllowed, incomingAllowed func(string) bool, typeCode func(string, string)) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.hidAllowed, g.incomingAllowed, g.typeCode
 }
 
 // audioProfiles are the service classes a connection may be authorized for: A2DP source and sink,
@@ -773,12 +994,22 @@ var audioProfiles = map[string]bool{
 	"00000019-0000-1000-8000-00805f9b34fb": true, // AVDTP
 }
 
+// hidProfiles are the input and companion device-info/battery UUIDs allowed only for remotes
+// explicitly approved via hidAllowed.
+var hidProfiles = map[string]bool{
+	"00001124-0000-1000-8000-00805f9b34fb": true, // Classic HID
+	"00001812-0000-1000-8000-00805f9b34fb": true, // BLE HID over GATT (HOGP)
+	"0000180f-0000-1000-8000-00805f9b34fb": true, // Battery Service
+	"0000180a-0000-1000-8000-00805f9b34fb": true, // Device Information
+	"00001200-0000-1000-8000-00805f9b34fb": true, // PnP Information
+}
+
 func rejected(what string) *dbus.Error {
 	return dbus.NewError("org.bluez.Error.Rejected", []any{what})
 }
 
 // open is whether a pairing may go ahead now.
-func (g agent) open(path dbus.ObjectPath, what string) *dbus.Error {
+func (g *agent) open(path dbus.ObjectPath, what string) *dbus.Error {
 	if pairingAllowed(path) {
 		return nil
 	}
@@ -786,6 +1017,11 @@ func (g agent) open(path dbus.ObjectPath, what string) *dbus.Error {
 		return nil
 	}
 	if g.pairing != nil && g.pairing() {
+		_, incomingAllowed, _ := g.callbacks()
+		if incomingAllowed != nil && !incomingAllowed(string(path)) {
+			slog.Warn("bluetooth: refused incoming pairing from unchosen HID device", "device", string(path), "request", what)
+			return rejected("input device must be chosen on the device or setup page")
+		}
 		if g.paired != nil {
 			g.paired(string(path))
 		}
@@ -795,27 +1031,54 @@ func (g agent) open(path dbus.ObjectPath, what string) *dbus.Error {
 	return rejected("not in pairing mode")
 }
 
-func (agent) Release() *dbus.Error { return nil }
+func (*agent) Release() *dbus.Error { return nil }
 
-func (g agent) RequestPinCode(path dbus.ObjectPath) (string, *dbus.Error) {
+func (g *agent) RequestPinCode(path dbus.ObjectPath) (string, *dbus.Error) {
 	if err := g.open(path, "pin"); err != nil {
 		return "", err
 	}
-	return "0000", nil
+	return pinFor(path), nil
 }
 
-func (agent) DisplayPinCode(dbus.ObjectPath, string) *dbus.Error { return nil }
+func (g *agent) DisplayPinCode(path dbus.ObjectPath, pincode string) *dbus.Error {
+	if err := g.open(path, "display-pin"); err != nil {
+		return err
+	}
+	hidAllowed, _, typeCode := g.callbacks()
+	if hidAllowed == nil || !hidAllowed(string(path)) {
+		slog.Warn("bluetooth: refused PIN display for unapproved HID device", "device", string(path))
+		return rejected("input device not chosen for pairing")
+	}
+	slog.Info("bluetooth keyboard PIN displayed", "device", string(path))
+	if typeCode != nil {
+		typeCode(string(path), pincode)
+	}
+	return nil
+}
 
-func (g agent) RequestPasskey(path dbus.ObjectPath) (uint32, *dbus.Error) {
+func (g *agent) RequestPasskey(path dbus.ObjectPath) (uint32, *dbus.Error) {
 	if err := g.open(path, "passkey"); err != nil {
 		return 0, err
 	}
 	return 0, nil
 }
 
-func (agent) DisplayPasskey(dbus.ObjectPath, uint32, uint16) *dbus.Error { return nil }
+func (g *agent) DisplayPasskey(path dbus.ObjectPath, passkey uint32, entered uint16) *dbus.Error {
+	if err := g.open(path, "display-passkey"); err != nil {
+		return err
+	}
+	hidAllowed, _, typeCode := g.callbacks()
+	if hidAllowed == nil || !hidAllowed(string(path)) {
+		slog.Warn("bluetooth: refused passkey display for unapproved HID device", "device", string(path))
+		return rejected("input device not chosen for pairing")
+	}
+	if entered == 0 && typeCode != nil {
+		typeCode(string(path), fmt.Sprintf("%06d", passkey))
+	}
+	return nil
+}
 
-func (g agent) RequestConfirmation(path dbus.ObjectPath, passkey uint32) *dbus.Error {
+func (g *agent) RequestConfirmation(path dbus.ObjectPath, passkey uint32) *dbus.Error {
 	if err := g.open(path, "confirmation"); err != nil {
 		return err
 	}
@@ -827,16 +1090,21 @@ func (g agent) RequestConfirmation(path dbus.ObjectPath, passkey uint32) *dbus.E
 	return nil
 }
 
-func (g agent) RequestAuthorization(path dbus.ObjectPath) *dbus.Error {
+func (g *agent) RequestAuthorization(path dbus.ObjectPath) *dbus.Error {
 	return g.open(path, "authorization")
 }
 
-func (agent) AuthorizeService(path dbus.ObjectPath, uuid string) *dbus.Error {
-	if audioProfiles[strings.ToLower(uuid)] {
+func (g *agent) AuthorizeService(path dbus.ObjectPath, uuid string) *dbus.Error {
+	u := strings.ToLower(uuid)
+	if audioProfiles[u] {
 		return nil
 	}
-	slog.Warn("bluetooth: refused a connection for a profile other than audio", "device", string(path), "uuid", uuid)
-	return rejected("only audio profiles are allowed")
+	hidAllowed, _, _ := g.callbacks()
+	if hidProfiles[u] && hidAllowed != nil && hidAllowed(string(path)) {
+		return nil
+	}
+	slog.Warn("bluetooth: refused a connection for an unauthorized profile", "device", string(path), "uuid", uuid)
+	return rejected("profile not authorized")
 }
 
-func (agent) Cancel() *dbus.Error { return nil }
+func (*agent) Cancel() *dbus.Error { return nil }

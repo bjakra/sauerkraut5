@@ -5,16 +5,23 @@ package display
 import (
 	"errors"
 	"log/slog"
+	"sync/atomic"
 	"time"
 
 	esphome "github.com/ygelfand/go-esphome-device"
 
 	"github.com/HuskerMinion/techo5/echod/internal/config"
+	"github.com/HuskerMinion/techo5/echod/internal/feature/home"
 	"github.com/HuskerMinion/techo5/echod/internal/hardware/screen"
 )
 
 // The Show's own parts of the night (night_select.go has what the Spot shares): its actions, the pages
 // Home Assistant puts up over the night, and the night light's scale on its panels.
+
+// errNoCalendarAccess is calendar_show's answer when the device has no way to read the calendars it
+// shows: the calendar is read from Home Assistant with the token given on the setup page (or with the
+// home_assistant action), which the ESPHome connection alone doesn't give.
+var errNoCalendarAccess = errors.New("calendar: no Home Assistant token to read the calendars with; give the device one on its setup page or with the home_assistant action")
 
 // nightHoursSet is the night hours set; empty is no night.
 func nightHoursSet() string { return config.Get().Screen.Night }
@@ -47,6 +54,11 @@ func (d *Display) Actions() []*esphome.Action {
 				return nil, errors.New("calendar: this device shows no calendar; choose one with calendar_sources")
 			}
 			d.askedAtNight(time.Now())
+			// The page is up and says why it is empty; Home Assistant hears it too (techo5#791).
+			if !home.Get().CalendarReadable() {
+				slog.Warn("calendar: shown with no Home Assistant token to read its calendars")
+				return nil, errNoCalendarAccess
+			}
 			return nil, nil
 		},
 	}, {
@@ -152,13 +164,11 @@ func glowFor(wide bool) int {
 	return 6
 }
 
-// hasGlowRow: the Show's night light brightness is set in Home Assistant only.
-const hasGlowRow = false
+// glowWide mirrors d.wide (> 1000 px) once Open runs so glowLevelSet agrees with glowSetting (#840).
+var glowWide atomic.Bool
 
-// glowLevelSet and stepGlow are the Spot's brightness row, which the Show does not have.
-func glowLevelSet() int { return glowFor(false) }
-
-func (d *Display) stepGlow(int) {}
+// glowLevelSet is glowSetting for the settings sheet's rows, using the panel size once known (#840).
+func glowLevelSet() int { return glowFor(glowWide.Load()) }
 
 // nightClockSoon: the Show takes its night light up once nothing has happened for nightIdle, Night
 // light chosen or not.

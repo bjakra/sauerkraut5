@@ -40,6 +40,7 @@ finish() {
 B=$(. tools/linux/gpu-rootfs.base && echo "$BASE_VERSION")
 FORK=$(git rev-parse HEAD)
 git rev-parse -q --verify "$T^{commit}" > /dev/null || { echo "follow: no $T here: fetch TECHO5's tags first" >&2; exit 1; }
+git rev-parse -q --verify "$B^{commit}" > /dev/null || { echo "follow: no $B here: fetch TECHO5's $B tag first" >&2; exit 1; }
 note "Following TECHO5 $T (the fork was on $B)."
 note ""
 
@@ -169,7 +170,10 @@ fi
 if [ "$METHOD" = patches ]; then
 	# Committed as the merge it stands for, the fork and TECHO5's tag its parents: the fork's branch can
 	# go on from it as from any merge.
-	git add -A
+	case "$OUT" in
+	"$ROOT"/*) git add -A -- ":!${OUT#"$ROOT"/}" ;;
+	*) git add -A ;;
+	esac
 	tree=$(git write-tree)
 	merge=$(git commit-tree "$tree" -p "$FORK" -p "$(git rev-parse "$T^{commit}")" \
 		-m "Merge TECHO5 $T part by part${TAGS:+, without $TAGS}" -m "Made by sk5/follow.sh.")

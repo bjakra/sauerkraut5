@@ -6,10 +6,12 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	esphome "github.com/ygelfand/go-esphome-device"
 
+	"github.com/HuskerMinion/techo5/echod/internal/config"
 	"github.com/HuskerMinion/techo5/echod/internal/layout"
 
 	"github.com/HuskerMinion/techo5/echod/internal/lib/hook"
@@ -46,6 +48,10 @@ type Library struct {
 	// Guarded by muOwn.
 	selecting []string
 
+	// version counts the times the list of models was found changed (Reload, and a Reread that found
+	// something), so a caller can tell whether what it looked at before is still what is here.
+	version atomic.Uint64
+
 	// failed is the hash each id last failed to download as, under muOffers. A model that cannot be
 	// fetched is not tried again on every connect, only once Home Assistant offers a different one.
 	failed map[string]string
@@ -81,11 +87,28 @@ func NewLibrary(dir string) *Library {
 // Dir is where models are kept.
 func (l *Library) Dir() string { return l.dir }
 
-// Ours is what the device has.
+// Ours is what the device has, leaving out a retired image word unless this device already has it
+// chosen: a device using one keeps it until somebody picks another, and no other device is offered it.
 func (l *Library) Ours() []Model {
 	l.muOurs.Lock()
-	defer l.muOurs.Unlock()
-	return l.ours
+	ours := l.ours
+	l.muOurs.Unlock()
+
+	var wakeCfg config.Wake
+	var haveCfg bool
+	out := make([]Model, 0, len(ours))
+	for _, m := range ours {
+		if m.Retired {
+			if !haveCfg {
+				wakeCfg, haveCfg = config.Get().Wake, true
+			}
+			if !wakeCfg.Uses(m.ID) {
+				continue
+			}
+		}
+		out = append(out, m)
+	}
+	return out
 }
 
 // Reload re-reads the directory, and is called wherever what is on disk changes.
@@ -99,7 +122,34 @@ func (l *Library) Reload() {
 	l.muOurs.Lock()
 	l.ours = models
 	l.muOurs.Unlock()
+	l.version.Add(1)
 	l.Changed.Emit(struct{}{})
+}
+
+// Version changes whenever the list of models does. A model fetched again under the same id counts:
+// the file is new even though the list reads the same.
+func (l *Library) Version() uint64 { return l.version.Load() }
+
+// Reread is Reload for a look that usually finds nothing new: it tells listeners only when the models
+// on disk are not the ones it had (#657). Home Assistant's question about what the device can hear is
+// answered from it, so a list read at a bad moment - empty while the disk was not ready, after an update
+// - is not what the device goes on saying until it is restarted.
+func (l *Library) Reread() {
+	models, err := Installed(l.dir)
+	if err != nil {
+		slog.Error("listing wake words failed", "dir", l.dir, "err", err)
+		return
+	}
+
+	l.muOurs.Lock()
+	same := slices.EqualFunc(models, l.ours, func(a, b Model) bool { return a.ID == b.ID && a.Phrase == b.Phrase })
+	l.ours = models
+	l.muOurs.Unlock()
+	if !same {
+		l.version.Add(1)
+		slog.Info("wake words on disk changed since they were last read", "ours", len(models))
+		l.Changed.Emit(struct{}{})
+	}
 }
 
 // Offered records what Home Assistant is hosting, replacing what it offered before.
@@ -173,11 +223,7 @@ func (l *Library) Purge(inUse []string) (int, int64) {
 // Ensure downloads any of these that are offered and not already here, and reports everything the
 // device has afterwards, which is what a selection is resolved against.
 func (l *Library) Ensure(ids []string) []Model {
-	// Said before anything is resolved: a removal from the setup page after this sees the selection,
-	// and one before it has already gone from what the selection finds.
-	l.muOwn.Lock()
-	l.selecting = slices.Clone(ids)
-	l.muOwn.Unlock()
+	l.asking(ids)
 
 	var fetched bool
 	for _, id := range ids {
@@ -185,7 +231,10 @@ func (l *Library) Ensure(ids []string) []Model {
 			continue
 		}
 		o := l.offer(id)
-		if o.URL == "" || Have(l.dir, o) || l.uploaded(id) {
+		// One adopted before Adopt marked what it fetched is adopted again, which marks it. One the image
+		// carries (or a retired one this device still uses) is never marked, so a copy of it in
+		// custom_wake_words has nothing to adopt (image.go).
+		if o.URL == "" || (Have(l.dir, o) && (l.adopted(id) || activeFromImage(id, o.Hash))) || l.uploaded(id) {
 			continue
 		}
 		l.fetch(o)
@@ -196,6 +245,23 @@ func (l *Library) Ensure(ids []string) []Model {
 		l.Reload()
 	}
 	return l.Ours()
+}
+
+// OnDisk is Ensure without the downloads: what the device has now, for a load that cannot wait for
+// one. Home Assistant waits on the answer that restoring the saved selection comes before, and gives
+// up after five seconds, while a download is allowed twenty. A word offered with a new model loads as
+// it is on disk, and Stale finds it for a refresh to fetch afterwards.
+func (l *Library) OnDisk(ids []string) []Model {
+	l.asking(ids)
+	return l.Ours()
+}
+
+// asking says what a selection asks for, before anything is resolved: a removal from the setup page
+// after this sees the selection, and one before it has already gone from what the selection finds.
+func (l *Library) asking(ids []string) {
+	l.muOwn.Lock()
+	l.selecting = slices.Clone(ids)
+	l.muOwn.Unlock()
 }
 
 // Stale is the ids a slot is running from an old download: Home Assistant now offers a different model
@@ -214,7 +280,10 @@ func (l *Library) Stale() []string {
 		}
 		// One that is not here yet is the selection's to fetch, one sent from the setup page stays, and
 		// one that already failed as this hash waits for a new one.
-		if m, ok := Find(l.Ours(), id); !ok || m.Uploaded || Have(l.dir, o) || l.failedAs(id) == o.Hash {
+		// One adopted before Adopt marked what it fetched counts too: adopting it again marks it, and
+		// loading it again puts it on the exact front end. Not one the image carries, which stays where it
+		// is however many times Home Assistant offers the same file.
+		if m, ok := Find(l.Ours(), id); !ok || m.Uploaded || (Have(l.dir, o) && (m.FromHomeAssistant || activeFromImage(id, o.Hash))) || l.failedAs(id) == o.Hash {
 			continue
 		}
 		stale = append(stale, id)
@@ -262,6 +331,12 @@ func (l *Library) Loaded(ids []string) {
 func (l *Library) uploaded(id string) bool {
 	m, ok := Find(l.Ours(), id)
 	return ok && m.Uploaded
+}
+
+// adopted is whether the model with this id is marked as Home Assistant's (Adopt).
+func (l *Library) adopted(id string) bool {
+	m, ok := Find(l.Ours(), id)
+	return ok && m.FromHomeAssistant
 }
 
 func (l *Library) offer(id string) esphome.ExternalWakeWord {

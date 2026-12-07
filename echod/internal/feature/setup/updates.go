@@ -17,40 +17,60 @@ import (
 // installing by itself overnight - for a device with no Home Assistant to offer updates on.
 func updatesSection(w http.ResponseWriter, token string) {
 	fw := firmware.Get()
-	fmt.Fprintf(w, `<fieldset><legend>Updates</legend><p style="margin:0">Running <strong>%s</strong>.`,
-		html.EscapeString(layout.Version))
+	installing, _ := fw.Installing()
+	sectionOpen(w, "updates", tr("web_updates_title"), updatesSummary(layout.Version, fw.Offered(), installing, fw.AutoInstall())...)
+	fmt.Fprintf(w, `<p style="margin:0">%s`, trf("web_updates_running_s", html.EscapeString(layout.Version)))
 	if on, at := fw.Installing(); on {
-		fmt.Fprintf(w, ` Installing <strong>%s</strong>: <span id="upat">%d%%</span> downloaded.</p>
-		 <p class="note">The device restarts into it when the download is done, and is back in about a
-		  minute. This page checks by itself; after the restart, press the action button again to come back in.</p>
-		 <script>setTimeout(()=>location.reload(),3000)</script></fieldset>`, html.EscapeString(fw.Offered()), int(at*100))
+		fmt.Fprintf(w, ` %s</p>
+		 <p class="note">%s</p>
+		 <script>setTimeout(()=>location.reload(),3000)</script>`,
+			trf("web_updates_installing_s_s", html.EscapeString(fw.Offered()), fmt.Sprintf(`<span id="upat">%d%%</span>`, int(at*100))),
+			tr("web_updates_installing_note"))
+		sectionClose(w)
 		return
 	}
 	if why := fw.Failed(); why != "" {
-		fmt.Fprintf(w, `</p><div class="banner bad">The last install did not work: %s</div><p style="margin:0">`, html.EscapeString(why))
+		fmt.Fprintf(w, `</p><div class="banner bad">%s</div><p style="margin:0">`, trf("web_updates_install_failed_s", html.EscapeString(why)))
 	}
 	if v := fw.Offered(); v != "" {
-		fmt.Fprintf(w, ` <strong>%s</strong> is ready.</p>`, html.EscapeString(v))
-		fmt.Fprint(w, `<form method="post" action="/setup/save">`)
-		hidden(w, token, "update-install", "general")
-		fmt.Fprint(w, `<p><button type="submit">Install now</button></p>
-		 <p class="note">The device restarts into it, back in about a minute, and this page with it. If it
-		  does not start properly it goes back to the version it had.</p></form>`)
+		fmt.Fprintf(w, ` %s</p>`, trf("web_updates_ready_s", html.EscapeString(v)))
+		fmt.Fprintf(w, `<form method="post" action="/setup/save"%s>`, busy(busyInstall))
+		hidden(w, token, "update-install")
+		fmt.Fprintf(w, `<p><button type="submit">%s</button></p>
+		 <p class="note">%s</p></form>`, tr("web_updates_install_now"), tr("web_updates_install_note"))
 	} else {
-		fmt.Fprint(w, ` Nothing newer is waiting.</p>`)
-		fmt.Fprint(w, `<form method="post" action="/setup/save">`)
-		hidden(w, token, "update-check", "general")
-		fmt.Fprint(w, `<p><button type="submit">Check now</button></p></form>`)
+		fmt.Fprintf(w, ` %s</p>`, tr("web_updates_nothing_newer"))
+		fmt.Fprintf(w, `<form method="post" action="/setup/save"%s>`, busy(busyCheck))
+		hidden(w, token, "update-check")
+		fmt.Fprintf(w, `<p><button type="submit">%s</button></p></form>`, tr("web_updates_check_now"))
 	}
 	fmt.Fprint(w, `<form method="post" action="/setup/save">`)
-	hidden(w, token, "update-auto", "general")
+	hidden(w, token, "update-auto")
 	checked := ""
 	if fw.AutoInstall() {
 		checked = " checked"
 	}
-	fmt.Fprintf(w, `<p><label><input type="checkbox" name="auto" value="yes"%s style="width:auto"> Install updates
-	 automatically, overnight between 2 and 5 in the morning while nothing is playing</label></p>
-	 <p><button type="submit">Save</button></p></form></fieldset>`, checked)
+	fmt.Fprintf(w, `<p><label><input type="checkbox" name="auto" value="yes"%s style="width:auto"> %s</label></p>
+	 <p><button type="submit">%s</button></p></form>`, checked, tr("web_updates_auto"), tr("web_save"))
+	sectionClose(w)
+}
+
+// updatesSummary is the line on the shut card: the version running, what is offered or installing, and
+// whether updates install by themselves at night.
+func updatesSummary(version, offered string, installing, auto bool) []string {
+	out := []string{version}
+	switch {
+	case installing && offered != "":
+		out = append(out, trf("web_updates_sum_installing_s", offered))
+	case installing:
+		out = append(out, tr("web_updates_sum_installing"))
+	case offered != "":
+		out = append(out, trf("web_updates_sum_ready_s", offered))
+	}
+	if auto {
+		out = append(out, tr("web_updates_sum_auto"))
+	}
+	return out
 }
 
 func saveUpdates(what string, auto bool) string {
@@ -58,7 +78,7 @@ func saveUpdates(what string, auto bool) string {
 	switch what {
 	case "update-install":
 		if fw.Offered() == "" {
-			return "there is no update to install"
+			return tr("web_updates_none_to_install")
 		}
 		slog.Info("setup page: installing the offered update", "version", fw.Offered())
 		safe.Go("update install from the setup page", func() { fw.Install(context.Background()) })

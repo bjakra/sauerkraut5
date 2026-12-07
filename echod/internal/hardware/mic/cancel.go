@@ -15,6 +15,31 @@ import (
 // afford. This costs 6.4% of a core, and only while something is playing.
 const cancelTaps = 1024
 
+// cancelTapsJack is the filter's reach while the sound leaves by the headphone jack, 256 ms. A
+// powered speaker on the jack sits across the room, not a few centimeters from the microphones, and
+// its echo comes back late and spread out: measured on a Dot driving a portable speaker over AUX
+// (2026-11-15, white noise, the seven microphones averaged), the path peaks at 22-33 ms and holds 90%
+// of its energy by 88 ms and 99% by 185 ms. An ideal filter takes 7 dB off it at 1024 taps, 13 at
+// 2048 and 19 at 4096, while a fixed delay in front of 1024 taps buys only 1.5 dB: the filter was too
+// short, not too late. The capture replayed through this filter, six seconds of noise, gave 8.6, 14.5
+// and 15.4 dB, the last still rising. On the device, replies and sounds had 6-8 dB taken off before,
+// and a song 20.8 after. The filter's cost grows with its length, so this is about four times
+// cancelTaps' 6.4% of a core, and only while the jack plays, on the builds where longJack is set.
+const cancelTapsJack = 4096
+
+// LongEchoPath reports whether playback currently leaves by a path whose echo needs cancelTapsJack:
+// the speaker package sets it to "the output is the headphone jack". Nil, as in tests and tools that
+// never start a speaker, keeps cancelTaps. Read when a run starts, never during one.
+var LongEchoPath func() bool
+
+// tapsWanted is the filter length for the run about to start.
+func tapsWanted() int {
+	if longJack && LongEchoPath != nil && LongEchoPath() {
+		return cancelTapsJack
+	}
+	return cancelTaps
+}
+
 // cancelMu is how fast the filter adapts. It still takes 10 dB off the music within half a second of a
 // reply, and keeps what it learned between replies, so the first second is not where it matters.
 //
@@ -50,7 +75,11 @@ const refHold = Rate
 // once measured exactly as well as seven cancellers averaged, and 5 dB better than the center microphone
 // alone. Which path it reads is cancelInput's choice.
 type canceller struct {
-	filter *aec.Canceller
+	// filter is swapped by fitTaps from the capture loop while SetAdapting reaches it from elsewhere.
+	filter atomic.Pointer[filterSlot]
+
+	// adapting is what SetAdapting last asked for, so a filter built by fitTaps starts the same way.
+	adapting atomic.Bool
 
 	// ext is WebRTC's canceller in a helper process (webrtc.go), used instead of filter while it is
 	// set and healthy. engine names which one the user asked for.
@@ -74,14 +103,129 @@ type canceller struct {
 	hold int
 }
 
+// echoFilter is the built-in canceller's filter: aec.Canceller, or on a board with freqCancel the
+// frequency-domain one ahead of a short aec.Canceller (cascade).
+type echoFilter interface {
+	Process(mic, ref []int16) ([]int16, error)
+	ERLE() float64
+	SetAdapting(on bool)
+	Adapting() bool
+	Taps() int
+}
+
+// filterSlot holds the filter behind the atomic pointer.
+type filterSlot struct{ echoFilter }
+
+// newFilter is the filter of taps samples the board cancels with.
+func newFilter(taps int) (echoFilter, error) {
+	if freqCancel {
+		return newCascade(taps)
+	}
+	return aec.New(aec.Config{Taps: taps, Mu: cancelMu})
+}
+
+// cascade is aec.Freq, which takes the echo off evenly across the band, followed by a short
+// time-domain filter on what it left, which takes a few dB more off the bass, where the
+// frequency-domain filter's step control holds back.
+//
+// Measured on an Echo Dot 5th gen's own captures of music through its speaker (2026-11-23, 30 s at
+// 20 to 65% volume, the three microphones averaged, one pass as the daemon runs it), echo taken off
+// against the 1024-tap time-domain filter alone, 100-300 / 300-1000 / 1000-2000 / 2000-4000 /
+// 4000-7800 Hz:
+//
+//	35%:  28 / 27 / 31 / 24 / 17 dB   against 29 / 27 / 25 /  6 / 11
+//	65%:  27 / 24 / 27 / 20 / 13 dB   against 30 / 24 / 18 /  5 /  7
+//
+// "Hey Jarvis" laid over the same captures at -56 dBFS and scored through the daemon's path at 0.55:
+// 7 of 12 at 65% against 1 of 12, 8 against 7 at 50%, and nothing from the music alone with either. On
+// the unit's CPU it costs 1.7 ms a 20 ms frame against the 1024-tap filter's 2.0.
+type cascade struct {
+	freq *aec.Freq
+	tail *aec.Canceller
+
+	sumD, sumE float64
+}
+
+const (
+	cascadeTailTaps = 256
+	cascadeMu       = 0.1
+)
+
+func newCascade(taps int) (*cascade, error) {
+	f, err := aec.NewFreq(taps, Rate)
+	if err != nil {
+		return nil, err
+	}
+	t, err := aec.New(aec.Config{Taps: cascadeTailTaps, Mu: cascadeMu})
+	if err != nil {
+		return nil, err
+	}
+	return &cascade{freq: f, tail: t}, nil
+}
+
+func (c *cascade) Process(mic, ref []int16) ([]int16, error) {
+	e, err := c.freq.Process(mic, ref)
+	if err != nil {
+		return nil, err
+	}
+	out, err := c.tail.Process(e, ref)
+	if err != nil {
+		return nil, err
+	}
+	for i := range mic {
+		d, o := float64(mic[i]), float64(out[i])
+		c.sumD = c.sumD*(1-1.0/aec.ERLETau) + d*d
+		c.sumE = c.sumE*(1-1.0/aec.ERLETau) + o*o
+	}
+	return out, nil
+}
+
+func (c *cascade) ERLE() float64 {
+	if c.sumD <= 0 || c.sumE <= 0 {
+		return 0
+	}
+	return 10 * math.Log10(c.sumD/c.sumE)
+}
+
+func (c *cascade) SetAdapting(on bool) {
+	c.freq.SetAdapting(on)
+	c.tail.SetAdapting(on)
+}
+
+func (c *cascade) Adapting() bool { return c.freq.Adapting() }
+
+func (c *cascade) Taps() int { return c.freq.Taps() }
+
 func newCanceller() *canceller {
-	f, err := aec.New(aec.Config{Taps: cancelTaps, Mu: cancelMu})
+	f, err := newFilter(cancelTaps)
 	if err != nil {
 		// Only a bad Taps or Mu reaches this, and both are constants above.
 		slog.Error("echo cancellation unavailable", "err", err)
 		return nil
 	}
-	return &canceller{filter: f, engine: "builtin"}
+	c := &canceller{engine: "builtin"}
+	c.filter.Store(&filterSlot{f})
+	c.adapting.Store(f.Adapting())
+	return c
+}
+
+// fitTaps rebuilds the filter at taps long when it is another length, keeping whether it learns. What
+// it had learned goes: a new length comes with a new output, and the path it knew is not this one.
+// Called only as a run starts, so no block is ever canceled by half a filter.
+func (c *canceller) fitTaps(taps int) {
+	old := c.filter.Load()
+	if old.Taps() == taps {
+		return
+	}
+	f, err := newFilter(taps)
+	if err != nil {
+		slog.Error("echo cancellation: keeping the filter as it is", "taps", taps, "err", err)
+		return
+	}
+	f.SetAdapting(c.adapting.Load())
+	c.filter.Store(&filterSlot{f})
+	f.SetAdapting(c.adapting.Load()) // a SetAdapting between the two lines above reached the old filter
+	slog.Info("echo cancellation filter length", "from", old.Taps(), "to", taps)
 }
 
 // setEngine picks the canceller: "builtin" is the LMS filter above, "webrtc" the helper process.
@@ -119,11 +263,12 @@ func (c *canceller) process(mic, ref []int16) ([]int16, float64, error) {
 		c.ext = nil
 		c.engine = "builtin"
 	}
-	out, err := c.filter.Process(mic, ref)
+	f := c.filter.Load()
+	out, err := f.Process(mic, ref)
 	if err != nil {
 		return nil, 0, err
 	}
-	return out, c.filter.ERLE(), nil
+	return out, f.ERLE(), nil
 }
 
 // apply returns mic, one fixed path (see cancelInput), with the echo removed, or nil when there is
@@ -155,8 +300,12 @@ func (c *canceller) apply(raw []byte, mic []int16) []int16 {
 	}
 
 	if !c.active.Swap(true) {
-		slog.Info("echo cancellation running", "engine", c.engine, "taps", cancelTaps,
-			"ref_dbfs", blockDBFS(c.ref), "mic_dbfs", blockDBFS(mic))
+		c.fitTaps(tapsWanted())
+		attrs := []any{"engine", c.engine, "ref_dbfs", blockDBFS(c.ref), "mic_dbfs", blockDBFS(mic)}
+		if c.engine == "builtin" {
+			attrs = append(attrs, "taps", c.filter.Load().Taps()) // WebRTC's canceller has its own
+		}
+		slog.Info("echo cancellation running", attrs...)
 	}
 
 	out, erleDB, err := c.process(mic, c.ref)
@@ -274,6 +423,7 @@ func (s *Source) CancelEngine() string {
 // not change because somebody spoke.
 func (s *Source) SetAdapting(on bool) {
 	if s.cancel != nil {
-		s.cancel.filter.SetAdapting(on)
+		s.cancel.adapting.Store(on)
+		s.cancel.filter.Load().SetAdapting(on)
 	}
 }

@@ -3,6 +3,7 @@
 package display
 
 import (
+	"fmt"
 	"image"
 	"image/color"
 	"image/draw"
@@ -12,6 +13,8 @@ import (
 	"golang.org/x/image/font"
 
 	"github.com/HuskerMinion/techo5/echod/internal/feature/dashboard"
+	"github.com/HuskerMinion/techo5/echod/internal/feature/web"
+	"github.com/HuskerMinion/techo5/echod/internal/hardware/metrics"
 	"github.com/HuskerMinion/techo5/echod/internal/lib/mdi"
 	"github.com/HuskerMinion/techo5/echod/internal/lib/picscale"
 )
@@ -66,7 +69,14 @@ func (r *paint) dashPage(v dashboard.Drawn, scroll int, adj dashAdjusting, area 
 	if len(v.Sections) == 0 {
 		msg := v.Problem
 		if msg == "" {
-			msg = "Loading the dashboard…"
+			msg = tr("loading_the_dashboard")
+		}
+		if v.Connect {
+			if at := connectAddress(); at != "" {
+				r.connectPage(msg, at, area, pal)
+				r.setDash(nil, 0)
+				return
+			}
 		}
 		lines := r.wrapLines(fc.label, msg, area.Dx())
 		y := area.Min.Y + area.Dy()/2 - len(lines)*r.s(30)/2
@@ -195,29 +205,42 @@ func (r *paint) block(b dashboard.Block, x, y, w int, pal dashPal, adj dashAdjus
 		// Tiles fill lines of per. A wide tile (grid_options) gets a line to itself, so it starts a
 		// new line if the current one already has a tile on it. A tall tile is that many tile heights,
 		// and a line is as tall as its tallest tile.
-		col, top, lineH := 0, y, 0
-		for _, t := range b.Tiles {
+		boxes := make([]image.Rectangle, len(b.Tiles))
+		line := make([]int, len(b.Tiles))
+		col, top, lineH, n := 0, y, 0, 0
+		for i, t := range b.Tiles {
 			span := 1
 			if t.Wide {
 				span = per
 			}
 			if col > 0 && col+span > per {
-				col, top, lineH = 0, top+lineH+gap, 0
+				col, top, lineH, n = 0, top+lineH+gap, 0, n+1
 			}
-			n := max(t.High, 1)
+			high := max(t.High, 1)
 			left := x + col*(tw+gap)
-			box := image.Rect(left, top, left+span*tw+(span-1)*gap, top+n*th+(n-1)*gap)
-			if r.visible(box.Min.Y, box.Max.Y) {
-				r.tile(box, t, pal, adj)
-				r.zone(tiles, box, t)
-			}
-			lineH = max(lineH, box.Dy())
+			boxes[i] = image.Rect(left, top, left+span*tw+(span-1)*gap, top+high*th+(high-1)*gap)
+			line[i] = n
+			lineH = max(lineH, boxes[i].Dy())
 			if col += span; col >= per {
-				col, top, lineH = 0, top+lineH+gap, 0
+				col, top, lineH, n = 0, top+lineH+gap, 0, n+1
 			}
 		}
 		if col > 0 {
 			top += lineH + gap
+		}
+		// The tiles of a line draw their names at one size: if one name does not fit at the usual
+		// size, all of them take the smaller face, so a line never mixes the two (#789).
+		small := map[int]bool{}
+		for i, t := range b.Tiles {
+			if !r.tileNameFits(boxes[i], t) {
+				small[line[i]] = true
+			}
+		}
+		for i, t := range b.Tiles {
+			if box := boxes[i]; r.visible(box.Min.Y, box.Max.Y) {
+				r.tileSized(box, t, pal, adj, small[line[i]])
+				r.zone(tiles, box, t)
+			}
 		}
 		return top - gap - y
 
@@ -267,6 +290,12 @@ func (r *paint) block(b dashboard.Block, x, y, w int, pal dashPal, adj dashAdjus
 		}
 		return h
 
+	case b.Forecast != nil:
+		return r.forecastCard(*b.Forecast, x, y, w, pal, tiles)
+
+	case len(b.Marked) > 0:
+		return r.markedCard(b, x, y, w, pal)
+
 	case len(b.Text) > 0:
 		pad := r.s(cardPad) + r.s(4)
 		var lines []string
@@ -293,7 +322,7 @@ func (r *paint) block(b dashboard.Block, x, y, w int, pal dashPal, adj dashAdjus
 		return h
 
 	case b.Graph != nil:
-		h := r.s(graphH)
+		h := r.graphHeight(b.Graph.High)
 		if r.visible(y, y+h) {
 			r.graphCard(image.Rect(x, y, x+w, y+h), *b.Graph, pal)
 		}
@@ -375,23 +404,83 @@ func (r *paint) mdiIconIn(name string, b image.Rectangle, size int, c color.RGBA
 	r.text(face, string(g), b.Min.X+(b.Dx()-side)/2, b.Min.Y+b.Dy()/2-mid, c)
 }
 
+// tileCard is a tile's card: the theme's, leaning a little to the tile's color while it is on. The
+// badge alone said on from off, 44 px of a tile at a contrast under 1.6:1, and across a room a row of
+// tiles all looked the same.
+func tileCard(t dashboard.Tile, pal dashPal) color.RGBA {
+	if !t.On || t.Gone {
+		return pal.card
+	}
+	c := pal.active
+	if t.Color.A != 0 {
+		c = t.Color
+	}
+	return lerp(pal.card, c, tileOnTint)
+}
+
+// tileOnTint is how far the card of a tile that is on leans to its color.
+const tileOnTint = 0.12
+
+// tileInks are the colors of a tile's name and of what it is doing. What a tile that is on is doing is
+// drawn nearly as strong as its name, since that line is the news; one that is gone has both dimmed, so
+// it does not read as a tile that works.
+func tileInks(t dashboard.Tile, pal dashPal) (name, value color.RGBA) {
+	switch {
+	case t.Gone:
+		return lerp(pal.text, pal.card, 0.45), lerp(pal.sub, pal.card, 0.35)
+	case t.On:
+		return pal.text, lerp(pal.sub, pal.text, 0.7)
+	}
+	return pal.text, pal.sub
+}
+
 // tile draws one thing as Home Assistant's tile card does: a round badge with its icon, lit when it
 // is on, then its name, and what it is doing underneath.
 func (r *paint) tile(b image.Rectangle, t dashboard.Tile, pal dashPal, adj dashAdjusting) {
-	fc := r.faces()
-	r.roundFill(b, pal.rad, pal.card, pal.card)
+	r.tileSized(b, t, pal, adj, false)
+}
 
-	// A tile bigger than the usual one, set large or filling the screen, scales its badge and words
-	// with it: by its height, and no further than its width leaves room for the name.
+// tileScale is how much bigger than the usual one a tile in b is, set large or filling the screen: by
+// its height, and no further than its width leaves room for the name. big says it is larger; one that
+// is not has k 1.
+func (r *paint) tileScale(b image.Rectangle) (k float64, big bool) {
 	ref := r.s(tileH)
 	if r.nameBelow {
 		ref = r.s(tileBelowH)
 	}
-	k := min(float64(b.Dy())/float64(ref), float64(b.Dx())/float64(r.s(tileWide)), 2.5)
-	big := k > 1.05
-	if !big {
-		k = 1
+	k = min(float64(b.Dy())/float64(ref), float64(b.Dx())/float64(r.s(tileWide)), 2.5)
+	if k <= 1.05 {
+		return 1, false
 	}
+	return k, true
+}
+
+// tileNameFits says whether a tile in b has room for its name at the usual size, on one line. A tile
+// bigger than usual scales its words with it and decides for itself, so it always fits here.
+func (r *paint) tileNameFits(b image.Rectangle, t dashboard.Tile) bool {
+	if _, big := r.tileScale(b); big || t.Name == "" {
+		return true
+	}
+	pad := r.s(12)
+	room := b.Dx() - 2*pad
+	if !r.nameBelow {
+		room -= r.s(44) + r.s(12) // the badge and the space after it
+	}
+	return r.width(r.faces().label, t.Name) <= room
+}
+
+// tileSized is tile, with small asking for its name in the smaller face whether it fits or not, as the
+// other tiles of its line have theirs. A tile bigger than usual ignores small.
+func (r *paint) tileSized(b image.Rectangle, t dashboard.Tile, pal dashPal, adj dashAdjusting, small bool) {
+	fc := r.faces()
+	card := tileCard(t, pal)
+	r.roundFill(b, pal.rad, card, card)
+	nameInk, valueInk := tileInks(t, pal)
+
+	// A tile bigger than the usual one, set large or filling the screen, scales its badge and words
+	// with it: by its height, and no further than its width leaves room for the name.
+	k, big := r.tileScale(b)
+	small = small && !big
 	scale := func(n int) int { return int(float64(n) * k) }
 
 	// A level: a track along the foot of the tile, the sign that a finger can slide it, with a bar on it
@@ -431,7 +520,7 @@ func (r *paint) tile(b image.Rectangle, t dashboard.Tile, pal dashPal, adj dashA
 	}
 
 	if r.nameBelow {
-		r.tileBelow(b, t, pal, scale, big)
+		r.tileBelow(b, t, pal, scale, big, small)
 		return
 	}
 	pad := r.s(scale(12))
@@ -446,11 +535,11 @@ func (r *paint) tile(b image.Rectangle, t dashboard.Tile, pal dashPal, adj dashA
 	}
 	x := bx + badge + r.s(scale(12))
 	room := b.Max.X - pad - x
-	lines, nameFace := r.tileName(name, func() font.Face { return r.textFace(false, scale(21)) }, t.Name, room)
+	lines, nameFace := r.tileName(name, func() font.Face { return r.textFace(false, scale(21)) }, t.Name, room, small)
 	mid := b.Min.Y + b.Dy()/2
 	if len(lines) == 1 {
-		r.text(nameFace, lines[0], x, mid-r.s(scale(3)), pal.text)
-		r.text(value, r.fit(value, t.Value, room), x, mid+r.s(scale(24)), pal.sub)
+		r.text(nameFace, lines[0], x, mid-r.s(scale(3)), nameInk)
+		r.text(value, r.fit(value, t.Value, room), x, mid+r.s(scale(24)), valueInk)
 		return
 	}
 	// Two lines of name and the value fill the tile; with no value the two sit about its middle.
@@ -458,19 +547,19 @@ func (r *paint) tile(b image.Rectangle, t dashboard.Tile, pal dashPal, adj dashA
 	if t.Value == "" {
 		first, second = -11, 11
 	}
-	r.text(nameFace, lines[0], x, mid+r.s(scale(first)), pal.text)
-	r.text(nameFace, lines[1], x, mid+r.s(scale(second)), pal.text)
+	r.text(nameFace, lines[0], x, mid+r.s(scale(first)), nameInk)
+	r.text(nameFace, lines[1], x, mid+r.s(scale(second)), nameInk)
 	if t.Value != "" {
-		r.text(value, r.fit(value, t.Value, room), x, mid+r.s(scale(25)), pal.sub)
+		r.text(value, r.fit(value, t.Value, room), x, mid+r.s(scale(25)), valueInk)
 	}
 }
 
 // tileName is a tile's name as it is drawn, in lines and the face to draw them in. A name that fits on
-// one line is drawn at the usual size. One that does not is drawn in the smaller face (small is asked
-// for only then), on one line if that is enough and on two if not, and only what still does not fit on
-// two is cut short, at the end of the second line.
-func (r *paint) tileName(usual font.Face, small func() font.Face, name string, room int) ([]string, font.Face) {
-	if name == "" || r.width(usual, name) <= room {
+// one line is drawn at the usual size. One that does not, or any name when smaller asks for it, is
+// drawn in the smaller face (small is asked for only then), on one line if that is enough and on two if
+// not, and only what still does not fit on two is cut short, at the end of the second line.
+func (r *paint) tileName(usual font.Face, small func() font.Face, name string, room int, smaller bool) ([]string, font.Face) {
+	if name == "" || (!smaller && r.width(usual, name) <= room) {
 		return []string{name}, usual
 	}
 	face := small()
@@ -512,8 +601,8 @@ func (r *paint) tileBadge(ring image.Rectangle, t dashboard.Tile, pal dashPal, i
 // tileBelow is a tile with its badge, smaller, and what it is doing along the top, and its name under
 // them across the tile's whole width, so a long name has the room it would not have beside the badge;
 // one that still does not fit goes to two lines, as tileName has it. scale is tile's: the tile's size
-// against the usual one, and big whether it is larger.
-func (r *paint) tileBelow(b image.Rectangle, t dashboard.Tile, pal dashPal, scale func(int) int, big bool) {
+// against the usual one, big whether it is larger, and small whether its name takes the smaller face.
+func (r *paint) tileBelow(b image.Rectangle, t dashboard.Tile, pal dashPal, scale func(int) int, big, small bool) {
 	fc := r.faces()
 	// A tile taller than its words need - the words grow with its width, not its height - has them in
 	// the middle of it, with the same room above and below.
@@ -528,13 +617,14 @@ func (r *paint) tileBelow(b image.Rectangle, t dashboard.Tile, pal dashPal, scal
 		name, value = r.textFace(false, scale(29)), r.textFace(false, scale(21))
 	}
 	vx := x + badge + r.s(scale(10))
-	r.text(value, r.fit(value, t.Value, b.Max.X-pad-vx), vx, top+badge/2+r.s(scale(7)), pal.sub)
-	lines, nameFace := r.tileName(name, func() font.Face { return r.textFace(false, scale(21)) }, t.Name, b.Dx()-2*pad)
+	nameInk, valueInk := tileInks(t, pal)
+	r.text(value, r.fit(value, t.Value, b.Max.X-pad-vx), vx, top+badge/2+r.s(scale(7)), valueInk)
+	lines, nameFace := r.tileName(name, func() font.Face { return r.textFace(false, scale(21)) }, t.Name, b.Dx()-2*pad, small)
 	if len(lines) == 2 {
-		r.text(nameFace, lines[0], x, y0+r.s(scale(76)), pal.text)
-		r.text(nameFace, lines[1], x, y0+r.s(scale(99)), pal.text)
+		r.text(nameFace, lines[0], x, y0+r.s(scale(76)), nameInk)
+		r.text(nameFace, lines[1], x, y0+r.s(scale(99)), nameInk)
 	} else {
-		r.text(nameFace, lines[0], x, y0+r.s(scale(86)), pal.text)
+		r.text(nameFace, lines[0], x, y0+r.s(scale(86)), nameInk)
 	}
 }
 
@@ -563,7 +653,7 @@ func (r *paint) row(b image.Rectangle, t dashboard.Tile, pal dashPal, adj dashAd
 		sw := image.Rect(right-r.s(46), b.Min.Y+(b.Dy()-r.s(24))/2, right, b.Min.Y+(b.Dy()+r.s(24))/2)
 		track := lerp(pal.card, pal.sub, 0.35)
 		if t.On {
-			track = lerp(pal.card, pal.accent, 0.6)
+			track = pal.accent
 		}
 		r.roundFill(sw, float64(sw.Dy())/2, track, track)
 		knob := sw.Dy() - r.s(6)
@@ -571,9 +661,11 @@ func (r *paint) row(b image.Rectangle, t dashboard.Tile, pal dashPal, adj dashAd
 		if t.On {
 			kx = sw.Max.X - r.s(3) - knob
 		}
+		// The same knob on or off: it was the accent on a track of the accent, 2:1 against it, and the
+		// switch read as a blank pill. Where it sits says which, and now so does the track.
 		kc := lerp(pal.text, pal.card, 0.1)
-		if t.On {
-			kc = pal.accent
+		if t.On && colorContrast(kc, track) < 2.5 {
+			kc = pal.card
 		}
 		k := image.Rect(kx, sw.Min.Y+r.s(3), kx+knob, sw.Min.Y+r.s(3)+knob)
 		r.roundFill(k, float64(knob)/2, kc, kc)
@@ -585,6 +677,21 @@ func (r *paint) row(b image.Rectangle, t dashboard.Tile, pal dashPal, adj dashAd
 		right -= vw + r.s(12)
 	}
 	r.text(fc.label, r.fit(fc.label, t.Name, right-x), x, b.Min.Y+b.Dy()/2+r.s(10), pal.text)
+}
+
+// graphHeight is a graph card's height in pixels. Home Assistant's default sensor card is two grid
+// rows, which keeps graphH; each row past two adds half a graphH plus the card gap, clamped to the
+// visible panel height.
+func (r *paint) graphHeight(high int) int {
+	one := r.s(graphH)
+	h := one
+	if high > 2 {
+		h += (high - 2) * (one/2 + r.s(dashGap))
+	}
+	if limit := r.h - 2*r.s(dashSide); limit > 0 {
+		h = min(h, limit)
+	}
+	return h
 }
 
 // graphCard draws a sensor card: its icon, name and reading, and its recent history as a line with
@@ -614,9 +721,13 @@ func (r *paint) graphCard(b image.Rectangle, g dashboard.Graph, pal dashPal) {
 	yAt := func(v float64) int {
 		return area.Max.Y - int((v-lo)/(hi-lo)*float64(area.Dy()-r.s(4))) - r.s(2)
 	}
+	line := pal.accent
+	if g.Color.A != 0 {
+		line = g.Color
+	}
 	// color.RGBA is premultiplied: a translucent color has its channels scaled by its alpha.
 	const tint = 48
-	fill := color.RGBA{uint8(int(pal.accent.R) * tint / 255), uint8(int(pal.accent.G) * tint / 255), uint8(int(pal.accent.B) * tint / 255), tint}
+	fill := color.RGBA{uint8(int(line.R) * tint / 255), uint8(int(line.G) * tint / 255), uint8(int(line.B) * tint / 255), tint}
 	thick := max(r.s(3), 2)
 	prev := -1
 	for px := area.Min.X; px < area.Max.X; px++ {
@@ -635,7 +746,7 @@ func (r *paint) graphCard(b image.Rectangle, g dashboard.Graph, pal dashPal) {
 		if prev >= 0 {
 			top, bottom = min(prev, y), max(prev, y)
 		}
-		draw.Draw(r.dst, image.Rect(px, top-thick/2, px+1, bottom+thick-thick/2), image.NewUniform(pal.accent), image.Point{}, draw.Src)
+		draw.Draw(r.dst, image.Rect(px, top-thick/2, px+1, bottom+thick-thick/2), image.NewUniform(line), image.Point{}, draw.Src)
 		prev = y
 	}
 }
@@ -723,4 +834,40 @@ func cover(src, dst image.Rectangle) image.Rectangle {
 	h := max(1, sw*dh/dw)
 	y := src.Min.Y + (sh-h)/2
 	return image.Rect(src.Min.X, y, src.Max.X, y+h)
+}
+
+// connectPath is where on the setup page Connect to Home Assistant is (setup's ha_signin.go).
+const connectPath = "/setup?tab=network#sec-haaccess"
+
+// connectAddress is the setup page's address on this device for a phone to open, or nothing when the
+// device has no address to give (a variable for the previews, which show a made-up one).
+var connectAddress = func() string {
+	for _, ip := range metrics.Addresses() {
+		if v4 := ip.To4(); v4 != nil {
+			return fmt.Sprintf("http://%s:%d", v4, web.Port)
+		}
+	}
+	return ""
+}
+
+// connectPage is a drawn dashboard's page while the device has no access to Home Assistant: what to
+// do, and a QR code that opens the setup page at Connect to Home Assistant, with the page's address
+// under it for typing into a computer's browser instead, where a password manager fills the sign-in (#567).
+func (r *paint) connectPage(msg, at string, area image.Rectangle, pal dashPal) {
+	fc := r.faces()
+	side := min(area.Dy()*44/100, area.Dx()*40/100)
+	lines := r.wrapLines(fc.label, msg, area.Dx()*86/100)
+	line := r.s(30)
+	total := side + r.s(24) + len(lines)*line + r.s(14) + line
+	y := area.Min.Y + (area.Dy()-total)/2
+	x := area.Min.X + (area.Dx()-side)/2
+	r.qrCode(at+connectPath, image.Rect(x, y, x+side, y+side))
+	y += side + r.s(24)
+	for _, l := range lines {
+		y += line
+		r.text(fc.label, l, area.Min.X+(area.Dx()-r.width(fc.label, l))/2, y, pal.sub)
+	}
+	y += r.s(14) + line
+	typed := at + "/setup" // the words say where on it; a short address is what gets typed right
+	r.text(fc.label, typed, area.Min.X+(area.Dx()-r.width(fc.label, typed))/2, y, pal.text)
 }

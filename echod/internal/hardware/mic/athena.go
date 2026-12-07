@@ -1,8 +1,9 @@
-//go:build (!dot && !spot && !panel) || donut
+//go:build (!dot && !spot && !panel) || donut || cannoli
 
 package mic
 
 import (
+	"context"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -10,9 +11,11 @@ import (
 	"math"
 	"os"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/HuskerMinion/techo5/echod/internal/asp"
+	"github.com/HuskerMinion/techo5/echod/internal/hardware/privacy"
 	"github.com/HuskerMinion/techo5/echod/internal/layout"
 	"github.com/HuskerMinion/techo5/echod/internal/lib/alsa"
 	"github.com/HuskerMinion/techo5/echod/internal/lib/audio"
@@ -151,6 +154,9 @@ const athenaGainControl = "Ch%d Gain A"
 type athenaKernel struct {
 	micDevice   int
 	micChannels int
+	// micUse is how many of the stream's micChannels are microphones, the first ones; the rest are
+	// left out of the frame. Zero: all of them.
+	micUse int
 	// micBits is the microphones' sample width: 32 (S32_LE) on athena, where zero means it, or 16
 	// (S16_LE) for a codec that captures in that.
 	micBits   int
@@ -161,6 +167,10 @@ type athenaKernel struct {
 	refName string
 	// refControls are written before the reference is opened; one that fails means no reference.
 	refControls []athenaControl
+	// streamRef are the channels of the microphone stream that carry the playback, where the card loops
+	// it into the same capture (the Dot 5's UL9): read with the microphones, on their clock and at their
+	// rate, so the two cannot drift apart. refControls route it there. Nil: no reference in the stream.
+	streamRef   []int
 	controls    []athenaControl
 	gainControl string
 	// softRef: without the card's reference, it is lib/echoref's, made from what the speaker sent.
@@ -252,6 +262,14 @@ var athenaMainlineKernel = athenaKernel{
 	boostDB:  athenaMicBoostDB,
 }
 
+// mics is how many of the microphone stream's channels go into the frame.
+func (k *athenaKernel) mics() int {
+	if k.micUse > 0 {
+		return min(k.micUse, k.micChannels)
+	}
+	return k.micChannels
+}
+
 // athenaRunning is the kernel this unit is on; a workstation reads as Amazon's.
 func athenaRunning() *athenaKernel {
 	if boardKernel != nil {
@@ -282,7 +300,7 @@ func athenaWrite(m *alsa.Mixer, name string, v uint32) bool {
 // athenaGain sets the analog gain on every microphone, held to what the control allows.
 func athenaGain(m *alsa.Mixer, db int) {
 	k := athenaRunning()
-	for ch := 1; ch <= k.micChannels; ch++ {
+	for ch := 1; ch <= k.mics(); ch++ {
 		name := fmt.Sprintf(k.gainControl, ch)
 		c, err := m.Lookup(name)
 		if err != nil {
@@ -310,12 +328,123 @@ func athenaInit(k *athenaKernel) {
 	}
 	defer m.Close()
 	failed := 0
+	// The mute is read and the channels written as one, against athenaCodecCut: a mute from Home
+	// Assistant that lands while the capture opens is either seen here or written after these writes,
+	// never lost between the read and the write.
+	athenaChannels.Lock()
+	defer athenaChannels.Unlock()
+	cut := privacy.SoftwareCut()
+	here := privacy.MuteHeldHere()
+	skipped := false
 	for _, c := range k.controls {
-		if !athenaWrite(m, c.name, c.value) {
+		v := c.value
+		if athenaChannelEnable(c.name) {
+			var write bool
+			if v, write = athenaChannelValue(c.value, cut, here); !write {
+				skipped = true
+				continue
+			}
+		}
+		if !athenaWrite(m, c.name, v) {
 			failed++
 		}
 	}
-	slog.Info("athena: converter set up", "controls", len(k.controls), "failed", failed)
+	slog.Info("athena: converter set up", "controls", len(k.controls), "failed", failed, "software_mute", cut)
+	if skipped {
+		if off, err := athenaCodecRead(); err == nil && off {
+			slog.Warn("athena: the converter's channels are off; the daemon's mute holds them")
+		}
+	}
+}
+
+// athenaChannels is held while the converter's channel switches are decided and written, by the
+// capture opening (athenaInit) and by the software mute (athenaCodecCut).
+var athenaChannels sync.Mutex
+
+// athenaChannelValue is what a channel enable gets when the capture opens, and whether it is written at
+// all. The software mute's own switches: a microphone opened while it is on opens with its channels off,
+// so not one frame of the room reaches the bus (privacy, platform_athena.go). Only the daemon, which
+// holds the mute (privacy.MuteHeldHere), writes them at all. Any other process (the CLI's tools) has
+// only its own copy of the mute, which means nothing: written from it, the switches could go on behind
+// a software mute the daemon holds, or off under a daemon whose microphones are live, with nothing to
+// say why. There they are left as they are (athenaInit warns when they are off).
+func athenaChannelValue(want uint32, cut, here bool) (v uint32, write bool) {
+	if !here {
+		return 0, false
+	}
+	if cut {
+		return 0, true
+	}
+	return want, true
+}
+
+// athenaChannelEnable is whether a control is one of the mainline converter's channel enables, which
+// the software mute switches off.
+func athenaChannelEnable(name string) bool {
+	return strings.HasPrefix(name, "CH") && strings.HasSuffix(name, "_ASI_EN Switch")
+}
+
+// athenaCodecCut switches the converter's microphone channels off (cut) or back on, under a running
+// capture as well: every sample reads zero within a period, and the stream does not have to be opened
+// again (measured on a unit, 2026-11-22). It is the software mute's hold on the hardware on TECHO5's
+// mainline kernel, handed to privacy at start.
+func athenaCodecCut(cut bool) error {
+	athenaChannels.Lock()
+	defer athenaChannels.Unlock()
+	k := athenaRunning()
+	m, err := alsa.OpenMixer(Card)
+	if err != nil {
+		return fmt.Errorf("athena: opening the mixer: %w", err)
+	}
+	defer m.Close()
+	var v uint32
+	if !cut {
+		v = 1
+	}
+	failed := 0
+	for _, c := range k.controls {
+		if athenaChannelEnable(c.name) && !athenaWrite(m, c.name, v) {
+			failed++
+		}
+	}
+	if failed > 0 {
+		return fmt.Errorf("athena: %d of the converter's channel switches did not take", failed)
+	}
+	return nil
+}
+
+// athenaCodecRead is whether the converter's microphone channels are off: every channel enable reads
+// off. A channel left on is live, so one is enough to say not cut.
+func athenaCodecRead() (bool, error) {
+	k := athenaRunning()
+	m, err := alsa.OpenMixer(Card)
+	if err != nil {
+		return false, fmt.Errorf("athena: opening the mixer: %w", err)
+	}
+	defer m.Close()
+	for _, c := range k.controls {
+		if !athenaChannelEnable(c.name) {
+			continue
+		}
+		ctl, err := m.Lookup(c.name)
+		if err != nil {
+			return false, fmt.Errorf("athena: %s: %w", c.name, err)
+		}
+		v, err := m.Get(ctl)
+		if err != nil {
+			return false, err
+		}
+		if len(v) > 0 && v[0] != 0 {
+			return false, nil
+		}
+	}
+	return true, nil
+}
+
+func init() {
+	if layout.AthenaMainline() {
+		privacy.SetCodec(athenaCodecCut, athenaCodecRead)
+	}
 }
 
 // pairedCapture is the two devices read as one.
@@ -334,6 +463,9 @@ type pairedCapture struct {
 	boost          float32
 	meter          athenaMeter
 
+	// inStream: the reference is the microphone stream's own streamRef channels, routed at open.
+	inStream bool
+
 	// The software reference (athenaKernel.softRef): clock stamps the microphones' frames, got
 	// counts them since the stream started, and soft holds what Fill gave for the current read.
 	clock        echoref.Clock
@@ -346,10 +478,17 @@ func openAthena() (capture, error) {
 	k := athenaRunning()
 	athenaInit(k)
 
-	ref := openAthenaRef(k)
+	// A reference in the microphone stream takes the place of a reference device; where its routes
+	// cannot be set, the stream's channels carry nothing and the software reference stands in.
+	inStream := len(k.streamRef) > 0 && athenaRefRoutes(k)
+	var ref *alsa.Capture
+	if !inStream {
+		ref = openAthenaRef(k)
+	}
 	rates := k.micRates
-	soft := ref == nil && k.softRef
+	soft := ref == nil && !inStream && k.softRef
 	echoref.Use(soft)
+	echoref.Rejoin()
 
 	var mics *alsa.Capture
 	var err error
@@ -381,6 +520,7 @@ func openAthena() (capture, error) {
 	}
 
 	c := newPairedCapture(mics, ref, micRate)
+	c.inStream = inStream
 	if err := c.start(); err != nil {
 		_ = c.Close()
 		return nil, err
@@ -392,7 +532,7 @@ func openAthena() (capture, error) {
 		athenaADCBiasOn()
 	}
 	slog.Info("athena: capture open", "mics", fmt.Sprintf("hw:%d,%d", Card, k.micDevice),
-		"channels", k.micChannels, "rate", micRate, "reference", ref != nil, "ref_device", k.refDevice,
+		"channels", k.micChannels, "microphones", k.mics(), "rate", micRate, "reference", ref != nil || inStream, "ref_device", k.refDevice, "ref_in_stream", inStream,
 		"software_reference", soft)
 	return c, nil
 }
@@ -406,21 +546,8 @@ func openAthenaRef(k *athenaKernel) *alsa.Capture {
 		slog.Info("athena: no reference device on this kernel", "device", k.refDevice, "want", k.refName)
 		return nil
 	}
-	if len(k.refControls) > 0 {
-		m, err := alsa.OpenMixer(Card)
-		if err != nil {
-			slog.Warn("athena: no playback reference", "err", err)
-			return nil
-		}
-		ok := true
-		for _, c := range k.refControls {
-			ok = athenaWrite(m, c.name, c.value) && ok
-		}
-		_ = m.Close()
-		if !ok {
-			slog.Warn("athena: no playback reference, its routes could not be set")
-			return nil
-		}
+	if !athenaRefRoutes(k) {
+		return nil
 	}
 	ref, err := alsa.OpenPrepared(Card, k.refDevice, alsa.Config{
 		Channels:   athenaRefChannels,
@@ -435,6 +562,27 @@ func openAthenaRef(k *athenaKernel) *alsa.Capture {
 		return nil
 	}
 	return ref
+}
+
+// athenaRefRoutes writes the reference's routes (refControls), and is whether every one took.
+func athenaRefRoutes(k *athenaKernel) bool {
+	if len(k.refControls) == 0 {
+		return true
+	}
+	m, err := alsa.OpenMixer(Card)
+	if err != nil {
+		slog.Warn("athena: no playback reference", "err", err)
+		return false
+	}
+	ok := true
+	for _, c := range k.refControls {
+		ok = athenaWrite(m, c.name, c.value) && ok
+	}
+	_ = m.Close()
+	if !ok {
+		slog.Warn("athena: no playback reference, its routes could not be set")
+	}
+	return ok
 }
 
 // bits is the microphones' sample width.
@@ -473,18 +621,28 @@ func athenaInfoNames(info, name string) bool {
 }
 
 func newPairedCapture(mics, ref *alsa.Capture, micRate int) *pairedCapture {
-	k := athenaRunning()
-	c := &pairedCapture{mics: mics, ref: ref, k: k, micRate: micRate,
+	c := newPairedCaptureFor(athenaRunning(), micRate)
+	c.mics, c.ref = mics, ref
+	return c
+}
+
+// newPairedCaptureFor is a capture of kernel k's streams at micRate, its filters made, its devices not set.
+func newPairedCaptureFor(k *athenaKernel, micRate int) *pairedCapture {
+	c := &pairedCapture{k: k, micRate: micRate,
 		boost: float32(math.Pow(10, k.boostDB/20)), clock: echoref.NewClock(Rate)}
 	if micRate != Rate { // at Rate the converter has decimated already
-		c.micDec = make([]*audio.Decimator, k.micChannels)
+		c.micDec = make([]*audio.Decimator, k.mics())
 		for i := range c.micDec {
 			c.micDec[i] = audio.NewDecimator(micRate/Rate, athenaMicTaps)
 		}
 	}
-	if k.refRate != Rate { // at Rate the reference is used as it comes
+	refRate := k.refRate
+	if len(k.streamRef) > 0 { // a reference in the microphone stream comes at the microphones' rate
+		refRate = micRate
+	}
+	if refRate != Rate { // at Rate the reference is used as it comes
 		for i := range c.refDec {
-			c.refDec[i] = audio.NewDecimator(k.refRate/Rate, athenaRefTaps)
+			c.refDec[i] = audio.NewDecimator(refRate/Rate, athenaRefTaps)
 		}
 	}
 	return c
@@ -520,6 +678,7 @@ func (c *pairedCapture) restart() error {
 	}
 	c.clock.Reset()
 	c.got = 0
+	echoref.Rejoin()
 	if err := c.start(); err != nil {
 		return err
 	}
@@ -582,6 +741,10 @@ func (c *pairedCapture) readWithNative(buf []byte, policy func() bool, visit fun
 	}
 	// The single SoftwareCut decision now sees the complete native capture block.
 	cut := policy()
+	if c.micRate > Rate {
+		emitRaw(RawBlock{PCM: mics, Rate: c.micRate, Channels: c.k.micChannels, Mics: c.k.mics(),
+			Width: c.k.bits() / 8, Full: c.k.micFull, Cut: cut})
+	}
 	if cut || visit != nil {
 		shift := uint8(0)
 		if c.k.micFull == 1<<31 {
@@ -606,7 +769,7 @@ func (c *pairedCapture) readWithNative(buf []byte, policy func() bool, visit fun
 			visit(native)
 		}
 	}
-	if ref == nil && c.k.softRef {
+	if ref == nil && !c.inStream && c.k.softRef {
 		fill(frames)
 	}
 	c.convert(buf[:frames*frameBytes], mics, ref)
@@ -677,7 +840,7 @@ func (c *pairedCapture) convert(out, mics, ref []byte) {
 	}
 	if c.micDec == nil { // the converter's own 16 kHz: a frame in is a frame out
 		for at := 0; at+step <= len(mics) && f < frames; at, f = at+step, f+1 {
-			for ch := range c.k.micChannels {
+			for ch := range c.k.mics() {
 				y := sample(mics[at+width*ch:]) / c.k.micFull * c.boost
 				putS24(out[f*frameBytes+3*ch:], y)
 				c.meter.mic[ch] += float64(y) * float64(y)
@@ -702,6 +865,10 @@ func (c *pairedCapture) convert(out, mics, ref []byte) {
 		}
 	}
 
+	if c.inStream {
+		c.convertStreamRef(out, mics)
+		return
+	}
 	if ref == nil && c.softOK {
 		for f := range min(frames, len(c.softL)) {
 			putRef(out[f*frameBytes:], c.softL[f], c.softR[f], &c.meter.ref)
@@ -733,6 +900,41 @@ func (c *pairedCapture) convert(out, mics, ref []byte) {
 	}
 }
 
+// convertStreamRef takes the reference out of the microphone stream's streamRef channels, through the
+// same decimation as the microphones (athenaRefTaps is athenaMicTaps), so a sample of the reference and
+// a sample of the microphones out of it were recorded together. The channels are read at the
+// microphones' full scale and without their boost: the loopback is the digital stream, not a microphone.
+func (c *pairedCapture) convertStreamRef(out, mics []byte) {
+	frameBytes := Channels * Bits / 8
+	frames := len(out) / frameBytes
+	width := c.k.bits() / 8
+	step := c.k.micChannels * width
+	sample := func(b []byte) float32 {
+		if width == 2 {
+			return float32(int16(binary.LittleEndian.Uint16(b))) / c.k.micFull
+		}
+		return float32(int32(binary.LittleEndian.Uint32(b))) / c.k.micFull
+	}
+	f := 0
+	for at := 0; at+step <= len(mics) && f < frames; at += step {
+		var ys [athenaRefChannels]float32
+		var ready bool
+		for i := range athenaRefChannels {
+			ch := c.k.streamRef[min(i, len(c.k.streamRef)-1)]
+			x := sample(mics[at+width*ch:])
+			if d := c.refDec[i]; d != nil {
+				ys[i], ready = d.Push(x)
+			} else {
+				ys[i], ready = x, true
+			}
+		}
+		if ready {
+			putRef(out[f*frameBytes:], ys[0], ys[1], &c.meter.ref)
+			f++
+		}
+	}
+}
+
 // putRef writes one frame's playback reference: the first channel, the one the echo canceller reads
 // (referenceInto), is the mix of the two, and the second is the second as it was played. In mono the
 // two are the same and the mix is the first exactly; with the speakers in stereo, a sound mostly on
@@ -742,13 +944,6 @@ func putRef(frame []byte, a, b float32, meter *[athenaRefChannels]float64) {
 	meter[1] += float64(b) * float64(b)
 	putS24(frame[3*RefFirst:], (a+b)/2)
 	putS24(frame[3*(RefFirst+1):], b)
-}
-
-// putS24 writes a sample in [-1, 1) as S24_3LE, held to full scale.
-func putS24(b []byte, v float32) {
-	s := int32(math.Round(float64(v) * (1 << 23)))
-	s = min(max(s, -1<<23), 1<<23-1)
-	b[0], b[1], b[2] = byte(s), byte(s>>8), byte(s>>16)
 }
 
 // readFull reads until buf is full: a read the runtime's signals cut short is carried on.
@@ -785,11 +980,16 @@ func (c *pairedCapture) Close() error {
 // athenaMeterEvery of capture: per microphone the RMS and the peak, and the reference's RMS, in dBFS
 // after the boost, as the rest of the daemon hears them. For bring-up: it is how a wake word that
 // did not fire is told apart from microphones that heard nothing.
+//
+// Only the first of a capture is said at info, which answers whether the microphones hear anything;
+// the rest are debug. At info every ten seconds they were most of the log, and pushed out of the
+// rotated file everything else a report would need (#653).
 type athenaMeter struct {
 	mic     [maxMics]float64
 	micPeak [maxMics]float32
 	ref     [athenaRefChannels]float64
 	frames  int
+	told    bool
 }
 
 const athenaMeterEvery = 10 * Rate
@@ -814,9 +1014,13 @@ func (m *athenaMeter) report() {
 	for i := range ref {
 		ref[i] = db(m.ref[i] / n)
 	}
-	slog.Info("athena: capture levels", "mic_rms_dbfs", rms, "mic_peak_dbfs", peak, "ref_rms_dbfs", ref,
-		"seconds", m.frames/Rate)
-	*m = athenaMeter{}
+	level := slog.LevelDebug
+	if !m.told {
+		level = slog.LevelInfo
+	}
+	slog.Log(context.Background(), level, "athena: capture levels", "mic_rms_dbfs", rms, "mic_peak_dbfs", peak,
+		"ref_rms_dbfs", ref, "seconds", m.frames/Rate)
+	*m = athenaMeter{told: true}
 }
 
 func abs32(v float32) float32 {

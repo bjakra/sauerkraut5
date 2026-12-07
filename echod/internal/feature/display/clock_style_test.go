@@ -7,6 +7,7 @@ import (
 	"image/png"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -40,17 +41,19 @@ func TestShowClockStylesDraw(t *testing.T) {
 		rise: time.Date(2026, 9, 16, 6, 48, 0, 0, time.Local), set: time.Date(2026, 9, 16, 19, 5, 0, 0, time.Local), sunOK: true,
 		days: week,
 		next: []hass.Event{
-			{Summary: "Dentist", Start: at.Add(83 * time.Minute), End: at.Add(143 * time.Minute)},
-			{Summary: "Soccer practice", Start: at.Add(233 * time.Minute), End: at.Add(293 * time.Minute)},
-			{Summary: "Trash day", Start: time.Date(2026, 9, 17, 0, 0, 0, 0, time.Local), End: time.Date(2026, 9, 18, 0, 0, 0, 0, time.Local), AllDay: true},
+			{Summary: "Dentist", Calendar: "calendar.family", Start: at.Add(83 * time.Minute), End: at.Add(143 * time.Minute)},
+			{Summary: "Soccer practice", Calendar: "calendar.school", Start: at.Add(233 * time.Minute), End: at.Add(293 * time.Minute)},
+			{Summary: "Trash day", Calendar: "calendar.waste", Start: time.Date(2026, 9, 17, 0, 0, 0, 0, time.Local), End: time.Date(2026, 9, 18, 0, 0, 0, 0, time.Local), AllDay: true},
 		},
 		places: worldPlaces(nil),
+		// Three calendars, so the Dashboard and the Agenda show their dots in three colors.
+		calOrder: []string{"calendar.family", "calendar.school", "calendar.waste"},
 	}
 	named := facts
 	named.named = "Binary"
 	later := facts
-	later.next = append([]hass.Event{{Summary: "Doctor's appointment", Start: time.Date(2026, 9, 17, 9, 45, 0, 0, time.Local), End: time.Date(2026, 9, 17, 10, 45, 0, 0, time.Local)},
-		{Summary: "Still going", Start: at.Add(-30 * time.Minute), End: at.Add(time.Hour)}}, facts.next[:1]...)
+	later.next = append([]hass.Event{{Summary: "Doctor's appointment", Calendar: "calendar.family", Start: time.Date(2026, 9, 17, 9, 45, 0, 0, time.Local), End: time.Date(2026, 9, 17, 10, 45, 0, 0, time.Local)},
+		{Summary: "Still going", Calendar: "calendar.school", Start: at.Add(-30 * time.Minute), End: at.Add(time.Hour)}}, facts.next[:1]...)
 	running := []timer.Countdown{{Name: "Pasta", Left: 4*time.Minute + 32*time.Second, Total: 10 * time.Minute, Active: true}}
 	chips := []home.Chip{{Icon: "mdi:door", Text: "Back door open"}, {Icon: "mdi:thermometer", Text: "Upstairs 74°"}}
 	scenes := map[string]scene{
@@ -100,29 +103,93 @@ func TestShowClockStylesDraw(t *testing.T) {
 	clock24.Store(false)
 }
 
-func TestClockWords(t *testing.T) {
-	for _, c := range []struct {
-		h, m               int
-		lead, hour, period string
-	}{
-		{14, 7, "seven past", "two", "in the afternoon"},
-		{14, 0, "", "two o'clock", "in the afternoon"},
-		{14, 15, "quarter past", "two", "in the afternoon"},
-		{14, 30, "half past", "two", "in the afternoon"},
-		{14, 45, "quarter to", "three", "in the afternoon"},
-		{14, 37, "twenty-three to", "three", "in the afternoon"},
-		{9, 1, "a minute past", "nine", "in the morning"},
-		{11, 59, "a minute to", "twelve", "in the morning"},
-		{12, 0, "", "noon", ""},
-		{0, 0, "", "midnight", ""},
-		{23, 50, "ten to", "twelve", "at night"},
-		{19, 20, "twenty past", "seven", "in the evening"},
-		{4, 45, "quarter to", "five", "in the morning"}, // the part of the day is the hour said
-		{17, 45, "quarter to", "six", "in the evening"},
+// The words style says the time in the screen's language; the rules themselves are locale's.
+func TestClockWordsFollowTheScreen(t *testing.T) {
+	config.Use(filepath.Join(t.TempDir(), "state.json"))
+	t.Cleanup(func() { _ = config.Set().Screen().Language("") })
+	at := time.Date(2026, 9, 16, 18, 28, 0, 0, time.Local)
+	for _, c := range []struct{ lang, said string }{
+		{"", "it's twenty-eight past six in the evening"},
+		{"de", "es ist kurz vor halb sieben abends"},
+		{"es", "son las seis y veintiocho de la tarde"},
+		{"ca", "falten dos minuts per dos quarts de set de la tarda"},
+		{"ja", "it's twenty-eight past six in the evening"},
 	} {
-		lead, hour, period := clockWords(time.Date(2026, 9, 16, c.h, c.m, 0, 0, time.Local))
-		if lead != c.lead || hour != c.hour || period != c.period {
-			t.Errorf("%02d:%02d = %q %q %q, want %q %q %q", c.h, c.m, lead, hour, period, c.lead, c.hour, c.period)
+		if err := config.Set().Screen().Language(c.lang); err != nil {
+			t.Fatal(err)
 		}
+		w := clockWords(at)
+		parts := []string{w.Intro, w.Lead(), w.Hour, w.Period}
+		if w.HourFirst {
+			parts = []string{w.Intro, w.Hour, w.Lead(), w.Period}
+		}
+		if got := strings.Join(parts, " "); got != c.said {
+			t.Errorf("%q: %q, want %q", c.lang, got, c.said)
+		}
+	}
+}
+
+// The Spanish hour-first layout at a long time - "son las / cuatro / y cuarenta y tres de la
+// madrugada" - which is what makes it shrink and split the part of the day; with SHOW_PREVIEW set,
+// each panel's is written there.
+func TestShowClockWordsSpanishPreview(t *testing.T) {
+	config.Use(filepath.Join(t.TempDir(), "state.json"))
+	previewFont(t)
+	t.Cleanup(func() {
+		_ = config.Set().Screen().ClockStyle("")
+		_ = config.Set().Screen().Language("")
+	})
+	if err := config.Set().Screen().ClockStyle("words"); err != nil {
+		t.Fatal(err)
+	}
+	if err := config.Set().Screen().Language("es"); err != nil {
+		t.Fatal(err)
+	}
+	s := scene{now: time.Date(2026, 9, 16, 4, 43, 0, 0, time.Local), phase: "idle"}
+	for _, panel := range []struct {
+		name       string
+		wide, high int
+	}{{"", showWide, showHigh}, {"-show8", show8Wide, show8High}} {
+		img := image.NewRGBA(image.Rect(0, 0, panel.wide, panel.high))
+		newRenderer(img).draw(s)
+		goldenSave(t, "style-Words-es"+panel.name, img)
+	}
+}
+
+// The Catalan quarter clock down the panel - "falten quatre minuts / per dos quarts de / dues de la
+// tarda" - a long lead that makes it shrink; with SHOW_PREVIEW set, each panel's is written there.
+func TestShowClockWordsCatalanPreview(t *testing.T) {
+	config.Use(filepath.Join(t.TempDir(), "state.json"))
+	previewFont(t)
+	t.Cleanup(func() {
+		_ = config.Set().Screen().ClockStyle("")
+		_ = config.Set().Screen().Language("")
+	})
+	if err := config.Set().Screen().ClockStyle("words"); err != nil {
+		t.Fatal(err)
+	}
+	if err := config.Set().Screen().Language("ca"); err != nil {
+		t.Fatal(err)
+	}
+	s := scene{now: time.Date(2026, 9, 16, 13, 26, 0, 0, time.Local), phase: "idle"}
+	for _, panel := range []struct {
+		name       string
+		wide, high int
+	}{{"", showWide, showHigh}, {"-show8", show8Wide, show8High}} {
+		img := image.NewRGBA(image.Rect(0, 0, panel.wide, panel.high))
+		newRenderer(img).draw(s)
+		goldenSave(t, "style-Words-ca"+panel.name, img)
+	}
+}
+
+// The Dashboard and the Agenda put each event's calendar color beside it (#667): a calendar with no
+// color from Home Assistant takes ours by its place among the calendars shown, as in the calendar, so
+// two calendars' events have two colors.
+func TestStyleEventColorByCalendar(t *testing.T) {
+	f := styleFacts{calOrder: []string{"calendar.family", "calendar.school"}}
+	family := f.eventColor(hass.Event{Calendar: "calendar.family"})
+	school := f.eventColor(hass.Event{Calendar: "calendar.school"})
+	if family != calendarColors[0] || school != calendarColors[1] {
+		t.Fatalf("the dots are %v and %v, want %v and %v", family, school, calendarColors[0], calendarColors[1])
 	}
 }

@@ -19,6 +19,7 @@ import (
 	"errors"
 	"fmt"
 	"image"
+	"log/slog"
 	"os"
 	"strconv"
 	"strings"
@@ -89,9 +90,11 @@ func ioctl(fd uintptr, req uintptr, arg unsafe.Pointer) error {
 
 // Device is the open framebuffer.
 type Device struct {
-	f   *os.File
-	mem []byte
-	v   varInfo
+	// closing is the daemon going away (Blank): the GPU helper is not brought back for a last frame.
+	closing bool
+	f       *os.File
+	mem     []byte
+	v       varInfo
 
 	line      int // bytes per panel row
 	pageBytes int
@@ -137,6 +140,11 @@ type Device struct {
 	// out is the board's own way to the pages (output.go); nil on the framebuffer.
 	out output
 
+	// yieldMu serializes Yield, Reclaim, Present and PresentFrame when an add-on takes the panel.
+	yieldMu sync.Mutex
+	yielded bool
+	revoked bool
+	granted []savedNode
 	// frames sums up what Present showed, for the log (frames.go).
 	frames frameStats
 }
@@ -264,6 +272,11 @@ func (d *Device) String() string {
 // drawn: the turn is a third of a frame on the Show 8, and a copy a tenth of it. The next Present (or
 // PresentFrame, or Close) waits for it first, and says if it failed.
 func (d *Device) Present() error {
+	d.yieldMu.Lock()
+	defer d.yieldMu.Unlock()
+	if d.yielded {
+		return nil
+	}
 	err := d.settle()
 	began := time.Now()
 	if d.presentGPU() {
@@ -302,9 +315,22 @@ func (d *Device) Present() error {
 	return err
 }
 
+// Wants is whether the panel needs a Present though nothing on the canvas changed: the GPU helper
+// that drew it gone, or its wait to be tried again over (gpuWants). The display's frame loop, which
+// skips the frames of a clock that has not changed, presents then all the same.
+func (d *Device) Wants() bool {
+	d.yieldMu.Lock()
+	defer d.yieldMu.Unlock()
+	return !d.yielded && d.gpuWants()
+}
+
 // Settle waits for the last Present to reach the panel, and says if it failed: for whatever has to
 // happen only once the frame is showing, such as lighting the backlight over it.
 func (d *Device) Settle() error {
+	// Under yieldMu, as Present: a frame that failed takes the screen off the GPU (leaveGPU), which
+	// Yield and Reclaim change too.
+	d.yieldMu.Lock()
+	defer d.yieldMu.Unlock()
 	err := d.settle()
 	if e := d.settleGPU(); err == nil {
 		err = e
@@ -552,7 +578,24 @@ func (d *Device) pan(next int) error {
 	return nil
 }
 
-// Close unmaps and closes the framebuffer. The last frame stays on the panel.
+// Blank paints the panel black, for the daemon going away: a panel keeps showing the last frame it
+// was sent after the daemon has gone, with the backlight off as well, and some glass holds a picture
+// left that long (the Echo Show 5 2nd gen's kept a shadow of the clock's digits, #560). It does not
+// bring the GPU helper back to do it (closing): one that has gone is not started only to be let go of.
+// A crash never gets here; a stop does, and the display decides when a restart's own screen should
+// stay up instead.
+func (d *Device) Blank() {
+	if d.canvas == nil {
+		return
+	}
+	d.closing = true
+	blank(d.canvas)
+	if err := d.Present(); err != nil {
+		slog.Warn("screen: painting the panel black on the way out failed", "err", err)
+	}
+}
+
+// Close unmaps and closes the framebuffer. The last frame stays on the panel; Blank first to clear it.
 func (d *Device) Close() error {
 	_ = d.settle()
 	_ = d.settleGPU() // the last frame stays on the panel: it has to be there first
@@ -572,6 +615,13 @@ func (d *Device) Close() error {
 		return nil
 	}
 	return d.f.Close()
+}
+
+// blank paints c black, fully opaque.
+func blank(c *image.RGBA) {
+	for i := 0; i < len(c.Pix); i += 4 {
+		c.Pix[i], c.Pix[i+1], c.Pix[i+2], c.Pix[i+3] = 0, 0, 0, 0xff
+	}
 }
 
 // The 2nd gen Show 8 on TECHO5's mainline kernel has a pwm-backlight instead of Amazon's LED class

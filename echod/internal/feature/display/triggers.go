@@ -9,6 +9,7 @@ import (
 	esphome "github.com/ygelfand/go-esphome-device"
 
 	"github.com/HuskerMinion/techo5/echod/internal/config"
+	"github.com/HuskerMinion/techo5/echod/internal/feature/firstrun"
 	"github.com/HuskerMinion/techo5/echod/internal/lib/triggers"
 )
 
@@ -17,11 +18,17 @@ import (
 // are used is the Screen language setting; unset, every language is matched. The same setting is the
 // language the clock's dates and the weather are written in (lib/locale), English when unset.
 
-// The Screen language row's choices. Match all is first, and is what a device comes up in.
-var (
-	langOptions = []string{"Match all", "English", "Deutsch", "Español", "Français", "Galego", "Italiano", "Nederlands", "Português", "Русский", "Türkçe", "日本語"}
-	langCodes   = []string{triggers.MatchAll, "en", "de", "es", "fr", "gl", "it", "nl", "pt", "ru", "tr", "ja"}
-)
+// The Screen language row's choices: Match all first, which is what a device comes up in, and then the
+// languages first run offers (firstrun.Languages), each in its own words.
+var langOptions, langCodes = langChoices()
+
+func langChoices() (options, codes []string) {
+	options, codes = []string{"Match all"}, []string{triggers.MatchAll}
+	for _, l := range firstrun.Languages {
+		options, codes = append(options, l.Name), append(codes, l.Code)
+	}
+	return options, codes
+}
 
 // langLabels are the choices as the screen shows them: the same names, except the first, which says
 // what it does in the screen's own language. Home Assistant keeps langOptions' English, which is the
@@ -33,13 +40,20 @@ func langLabels() []string {
 }
 
 func langIndex() int {
-	cur := config.Get().Screen.Language
+	cur := screenLang()
 	for i, c := range langCodes {
 		if c == cur {
 			return i
 		}
 	}
 	return 0
+}
+
+func setScreenLang(s *esphome.Select, lang string) {
+	storeScreenLang(lang)
+	if s != nil {
+		s.Set(langOptions[langIndex()])
+	}
 }
 
 // langSelect is Home Assistant's side of the same setting; the screen's row and this one show each
@@ -61,7 +75,7 @@ func langSelect() *esphome.Select {
 					slog.Error("saving the screen language failed", "err", err)
 					return
 				}
-				s.Set(v)
+				setScreenLang(s, langCodes[i])
 				return
 			}
 		}
@@ -72,15 +86,15 @@ func langSelect() *esphome.Select {
 
 // aboutWeather is whether what was heard asked about the weather.
 func aboutWeather(heard string) bool {
-	return triggers.AboutWeather(heard, config.Get().Screen.Language)
+	return triggers.AboutWeather(heard, screenLang())
 }
 
 // aboutRadar is whether what was heard asked for the rain map rather than the forecast.
 func aboutRadar(heard string) bool {
-	return triggers.AboutRadar(heard, config.Get().Screen.Language)
+	return triggers.AboutRadar(heard, screenLang())
 }
 
 // aboutGoingHome is whether what was heard asked for the clock back.
 func aboutGoingHome(heard string) bool {
-	return triggers.AboutGoingHome(heard, config.Get().Screen.Language)
+	return triggers.AboutGoingHome(heard, screenLang())
 }

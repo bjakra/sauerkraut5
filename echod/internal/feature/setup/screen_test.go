@@ -242,3 +242,265 @@ func TestTheSwipeNoteOnlyWithATapOnTheClock(t *testing.T) {
 		}
 	}
 }
+
+// Photo countdown on the setup page (#656): in with the screensaver's own choices, unticked on a new
+// device, saved ticked and saved unticked again; a form from before it had the screensaver's rows leaves
+// it as it is.
+func TestThePhotoCountdownOnTheSetupPage(t *testing.T) {
+	config.Use(filepath.Join(t.TempDir(), "state.json"))
+	SetScreen(&ScreenChoices{Styles: []string{"Classic"}, Current: func() int { return 0 }, Choose: func(int) {}})
+	t.Cleanup(func() { SetScreen(nil) })
+	shown := func() string {
+		w := httptest.NewRecorder()
+		screenSection(w, "tok")
+		s := w.Body.String()
+		saver := s[strings.Index(s, `<div class="saveronly">`):]
+		return saver[:strings.Index(saver, `</div>`)]
+	}
+	if !strings.Contains(shown(), `name="savercountdown" value="yes" style="width:auto">`) {
+		t.Error("not offered unticked with the screensaver's choices on a new device")
+	}
+	ticked := screenForm("0", config.SlideshowScreensaver, false)
+	ticked.Set("saverclock", "")
+	ticked.Set("savercountdown", "yes")
+	if p := saveScreen(form(ticked)); p != "" {
+		t.Fatal(p)
+	}
+	if !home.Get().SlideshowCountdown() {
+		t.Fatal("ticking it did not turn it on")
+	}
+	if !strings.Contains(shown(), `name="savercountdown" value="yes" style="width:auto" checked`) {
+		t.Error("not ticked once it is on")
+	}
+	if p := saveScreen(form(screenForm("0", config.SlideshowScreensaver, false))); p != "" || !home.Get().SlideshowCountdown() {
+		t.Errorf("a form without the screensaver's rows turned it off (%s)", p)
+	}
+	ticked.Del("savercountdown")
+	if p := saveScreen(form(ticked)); p != "" || home.Get().SlideshowCountdown() {
+		t.Errorf("unticking it left it on (%s)", p)
+	}
+}
+
+// The sunrise and sunset entities are on the Screen tab under the clock style, saved tidied, emptied to
+// go back to the worked-out times, and refused when they are not entity IDs; a form from before them
+// leaves them as they are.
+func TestTheSunEntitiesSave(t *testing.T) {
+	config.Use(filepath.Join(t.TempDir(), "state.json"))
+	SetScreen(&ScreenChoices{Styles: []string{"Classic", "Sun"}, Current: func() int { return 1 }, Choose: func(int) {}})
+	t.Cleanup(func() { SetScreen(nil) })
+
+	v := screenForm("1", "", false)
+	v.Set("sunrise", " Sensor.Sunrise_Effective ")
+	v.Set("sunset", "sensor.sunset_effective")
+	if p := saveScreen(form(v)); p != "" {
+		t.Fatal(p)
+	}
+	if h := config.Get().Home; h.SunriseEntity != "sensor.sunrise_effective" || h.SunsetEntity != "sensor.sunset_effective" {
+		t.Errorf("saved %q and %q", h.SunriseEntity, h.SunsetEntity)
+	}
+	w := httptest.NewRecorder()
+	screenSection(w, "tok")
+	page := w.Body.String()
+	style, rise := strings.Index(page, `name="clockstyle"`), strings.Index(page, `value="sensor.sunrise_effective"`)
+	if style < 0 || rise < style || !strings.Contains(page, `<label for="sunset">Sunset entity</label>`) {
+		t.Error("the sunrise and sunset entities are not shown under the clock style")
+	}
+
+	if p := saveScreen(form(screenForm("1", "", false))); p != "" || config.Get().Home.SunriseEntity == "" {
+		t.Errorf("a form without the rows changed them (%s)", p)
+	}
+	bad := screenForm("1", "", false)
+	bad.Set("sunrise", "seven o'clock")
+	if p := saveScreen(form(bad)); p == "" || config.Get().Home.SunriseEntity != "sensor.sunrise_effective" {
+		t.Errorf("a sunrise that is not an entity was taken (%s)", p)
+	}
+	v.Set("sunrise", "")
+	v.Set("sunset", "")
+	if p := saveScreen(form(v)); p != "" {
+		t.Fatal(p)
+	}
+	if h := config.Get().Home; h.SunriseEntity != "" || h.SunsetEntity != "" {
+		t.Errorf("emptied, they are %q and %q", h.SunriseEntity, h.SunsetEntity)
+	}
+}
+
+// Night light brightness (1 to 10) sits on the Screen tab for every screen device (#840), saves only when
+// changed from was_nightglow so an open browser tab does not overwrite a change made on the screen, and
+// rejects out-of-range values.
+func TestTheScreenSectionSavesNightLightBrightness(t *testing.T) {
+	config.Use(filepath.Join(t.TempDir(), "state.json"))
+	glow := 6
+	SetScreen(&ScreenChoices{
+		Styles: []string{"Classic"}, Current: func() int { return 0 }, Choose: func(int) {},
+		GlowNow: func() int { return glow }, SetGlow: func(v int) { glow = v },
+	})
+	t.Cleanup(func() { SetScreen(nil) })
+
+	w := httptest.NewRecorder()
+	screenSection(w, "tok")
+	body := w.Body.String()
+	for _, want := range []string{`id="nightglow" name="nightglow" type="number" min="1" max="10" step="1" value="6"`, `name="was_nightglow" value="6"`} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("missing %q in %s", want, body)
+		}
+	}
+
+	v := screenForm("0", "", false)
+	v.Set("nightglow", "2")
+	v.Set("was_nightglow", "6")
+	if p := saveScreen(form(v)); p != "" || glow != 2 {
+		t.Fatalf("saving nightglow=2: glow=%d err=%q", glow, p)
+	}
+
+	// Simulate the device changing glow to 8 while an old browser tab still had 6/was_6: saving another
+	// setting must leave glow at 8.
+	glow = 8
+	v = screenForm("0", "", false)
+	v.Set("nightglow", "6")
+	v.Set("was_nightglow", "6")
+	if p := saveScreen(form(v)); p != "" || glow != 8 {
+		t.Fatalf("unchanged nightglow clobbered external change: glow=%d err=%q", glow, p)
+	}
+
+	for _, bad := range []string{"0", "11", "-1", "abc", ""} {
+		v = screenForm("0", "", false)
+		v.Set("nightglow", bad)
+		v.Set("was_nightglow", "8")
+		if p := saveScreen(form(v)); p == "" || glow != 8 {
+			t.Errorf("bad nightglow=%q accepted (glow=%d, err=%q)", bad, glow, p)
+		}
+	}
+}
+
+// Show Microphone off and Subtle mute ring sit on the Screen tab where offered, save through their
+// callbacks, and stay as they are when a form without has_micoff / has_mutering is posted.
+func TestTheScreenSectionSavesMuteIndicators(t *testing.T) {
+	config.Use(filepath.Join(t.TempDir(), "state.json"))
+	here := false
+	SetScreen(&ScreenChoices{
+		Styles: []string{"Classic"}, Current: func() int { return 0 }, Choose: func(int) {},
+		ShowMicOffHere: func() bool { return here },
+		ShowMicOff:     func(on bool) { _ = config.Set().Screen().NoMicOffPill(!on) },
+	})
+	t.Cleanup(func() { SetScreen(nil) })
+
+	w := httptest.NewRecorder()
+	screenSection(w, "tok")
+	if strings.Contains(w.Body.String(), `name="micoff"`) {
+		t.Fatal("micoff offered when ShowMicOffHere is false")
+	}
+
+	here = true
+	SetScreen(&ScreenChoices{
+		Styles: []string{"Classic"}, Current: func() int { return 0 }, Choose: func(int) {},
+		ShowMicOffHere: func() bool { return here },
+		ShowMicOff:     func(on bool) { _ = config.Set().Screen().NoMicOffPill(!on) },
+		SubtleMuteRing: func(on bool) { _ = config.Set().Screen().MuteRingSubtle(on) },
+	})
+	w = httptest.NewRecorder()
+	screenSection(w, "tok")
+	body := w.Body.String()
+	for _, want := range []string{`name="micoff" value="yes" style="width:auto" checked`, `name="has_micoff" value="1"`, `name="mutering" value="yes"`} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("missing %q in %s", want, body)
+		}
+	}
+
+	// Posting an older form without has_micoff / has_mutering leaves both untouched.
+	if p := saveScreen(form(screenForm("0", "", false))); p != "" || config.Get().Screen.NoMicOffPill || config.Get().Screen.MuteRingSubtle {
+		t.Fatalf("legacy form changed mute settings: err=%q screen=%+v", p, config.Get().Screen)
+	}
+
+	v := screenForm("0", "", false)
+	v.Set("has_micoff", "1") // unchecked -> off
+	v.Set("has_mutering", "1")
+	v.Set("mutering", "yes")
+	if p := saveScreen(form(v)); p != "" || !config.Get().Screen.NoMicOffPill || !config.Get().Screen.MuteRingSubtle {
+		t.Fatalf("saving micoff=off mutering=on failed: err=%q screen=%+v", p, config.Get().Screen)
+	}
+}
+
+// Screen skin sits on the Screen tab where offered (Show and Spot), saves through the display's
+// callback into config, skips stale was_skin values so an open browser tab does not overwrite a change
+// made on the device, and rejects out-of-range values.
+func TestTheScreenSectionSavesSkin(t *testing.T) {
+	f, c := in(t)
+	skins := []string{"None", "LCARS", "E-ink"}
+	values := []string{"", "lcars", "eink"}
+	chosen := 0
+	SetScreen(&ScreenChoices{
+		Styles:     []string{"Classic"},
+		Current:    func() int { return 0 },
+		Choose:     func(int) {},
+		Skins:      skins,
+		SkinNow:    func() int { return chosen },
+		ChooseSkin: func(i int) { chosen = i; _ = config.Set().Screen().Skin(values[i]) },
+	})
+	t.Cleanup(func() { SetScreen(nil) })
+
+	w := httptest.NewRecorder()
+	screenSection(w, "tok")
+	body := w.Body.String()
+	for _, want := range []string{
+		`<label for="skin">Skin</label><select id="skin" name="skin">`,
+		`<option value="0" selected>None</option>`,
+		`<option value="1">LCARS</option>`,
+		`<option value="2">E-ink</option>`,
+		`<input type="hidden" name="was_skin" value="0">`,
+	} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("missing %q in screen section", want)
+		}
+	}
+	if hasScreen {
+		if page := get(f, "/setup?tab=screen", c).Body.String(); !strings.Contains(page, `<select id="skin" name="skin">`) {
+			t.Fatal("screen tab did not render the skin select")
+		}
+	}
+
+	v := screenForm("0", "", false)
+	v.Set("what", "screen")
+	v.Set("skin", "1")
+	v.Set("was_skin", "0")
+	to := post(t, f, c, v)
+	if to.Query().Get("tab") != formTab("screen") || to.Query().Get("saved") != "1" || to.Query().Get("at") != "screen" {
+		t.Fatalf("unexpected redirect %s", to)
+	}
+	if chosen != 1 || config.Get().Screen.Skin != "lcars" {
+		t.Fatalf("saved skin index=%d config=%q, want 1 / lcars", chosen, config.Get().Screen.Skin)
+	}
+
+	// Simulate an external change to E-ink while an older browser tab still had LCARS/was_skin=1:
+	// saving another screen setting must not overwrite E-ink.
+	chosen = 2
+	_ = config.Set().Screen().Skin("eink")
+	v = screenForm("0", "", false)
+	v.Set("skin", "1")
+	v.Set("was_skin", "1")
+	if p := saveScreen(form(v)); p != "" || chosen != 2 || config.Get().Screen.Skin != "eink" {
+		t.Fatalf("stale was_skin overwrote external change: chosen=%d config=%q err=%q", chosen, config.Get().Screen.Skin, p)
+	}
+
+	// A form from before skin was added leaves skin untouched.
+	if p := saveScreen(form(screenForm("0", "", false))); p != "" || chosen != 2 || config.Get().Screen.Skin != "eink" {
+		t.Fatalf("legacy form changed skin: chosen=%d config=%q err=%q", chosen, config.Get().Screen.Skin, p)
+	}
+
+	// Invalid skin values are rejected without changing skin.
+	for _, bad := range []string{"-1", "3", "lcars", ""} {
+		v = screenForm("0", "", false)
+		v.Set("skin", bad)
+		v.Set("was_skin", "2")
+		if p := saveScreen(form(v)); p == "" || chosen != 2 || config.Get().Screen.Skin != "eink" {
+			t.Errorf("bad skin=%q accepted (chosen=%d config=%q err=%q)", bad, chosen, config.Get().Screen.Skin, p)
+		}
+	}
+
+	// When no skins are offered, the control is not rendered.
+	SetScreen(&ScreenChoices{Styles: []string{"Classic"}, Current: func() int { return 0 }, Choose: func(int) {}})
+	w = httptest.NewRecorder()
+	screenSection(w, "tok")
+	if strings.Contains(w.Body.String(), `name="skin"`) {
+		t.Error("skin offered when Skins is empty")
+	}
+}

@@ -17,10 +17,13 @@ import (
 	"github.com/HuskerMinion/techo5/echod/internal/feature/alarm"
 	"github.com/HuskerMinion/techo5/echod/internal/feature/announce"
 	"github.com/HuskerMinion/techo5/echod/internal/feature/home"
+	"github.com/HuskerMinion/techo5/echod/internal/feature/houseword"
 	"github.com/HuskerMinion/techo5/echod/internal/feature/notify"
 	"github.com/HuskerMinion/techo5/echod/internal/feature/phone"
 	"github.com/HuskerMinion/techo5/echod/internal/feature/remind"
+	"github.com/HuskerMinion/techo5/echod/internal/feature/takes"
 	"github.com/HuskerMinion/techo5/echod/internal/feature/timer"
+	"github.com/HuskerMinion/techo5/echod/internal/feature/voice"
 	"github.com/HuskerMinion/techo5/echod/internal/lib/hass"
 )
 
@@ -80,6 +83,21 @@ func TestRoundScenesDraw(t *testing.T) {
 		week = append(week, hass.Day{When: at.AddDate(0, 0, i), Condition: c, High: float64(78 - 3*i), Low: float64(55 - 2*i), Rain: 10 * i})
 	}
 	scenes := map[string]roundScene{
+		"lost-home-spot":                {now: at, phase: "idle", weather: sky, linkDown: linkNoHome},
+		"portal-sign-in-spot":           {now: at, phase: "idle", weather: sky, linkDown: linkPortal},
+		"portal-notice-spot":            {now: at, phase: "idle", linkDown: linkPortal, portal: &portalView{page: portalNotice, episode: 1, capable: true, mac: "02:00:00:00:ab:12"}},
+		"portal-notice-no-hotspot-spot": {now: at, phase: "idle", linkDown: linkPortal, portal: &portalView{page: portalNotice, episode: 1, mac: "02:00:00:00:ab:12"}},
+		"portal-starting-spot":          {now: at, phase: "idle", linkDown: linkPortal, portal: &portalView{page: portalStarting, episode: 1, capable: true}},
+		"portal-hotspot-spot": {now: at, phase: "idle", linkDown: linkPortal, portal: &portalView{page: portalRunning, episode: 1, capable: true, name: "TECHO5-AB12",
+			password: "k7mq3vtx9cwe", code: "WIFI:T:WPA;S:TECHO5-AB12;P:k7mq3vtx9cwe;;", left: 9*time.Minute + 41*time.Second, phones: 1}},
+		"portal-online-spot":   {now: at, phase: "idle", portal: &portalView{page: portalOnline, episode: 1, capable: true}},
+		"portal-failed-spot":   {now: at, phase: "idle", linkDown: linkPortal, portal: &portalView{page: portalFailed, episode: 1, mac: "02:00:00:00:ab:12"}},
+		"lost-wifi-muted-spot": {now: at, phase: "idle", weather: sky, muted: true, linkDown: linkNoWifi},
+		"lost-home-night-spot": {now: at, phase: "idle", redClock: true, linkDown: linkNoHome},
+		"failed-spot":          {now: at, phase: "lingering", heard: "Turn off the porch light", failed: voice.FailedNoHome},
+		"failed-spot-alone":    {now: at, phase: "lingering", failed: voice.FailedNoAssistant},
+		"failed-spot-bars":     {now: at, phase: "lingering", heard: "Turn off the porch light", failed: voice.FailedTimeout, eq: &eqView{level: make([]float64, eqBands), peak: make([]float64, eqBands), quiet: true}},
+		"failed-spot-captions": {now: at, phase: "idle", weather: sky, cue: "lingering", failed: voice.FailedError},
 		"clock-weather":        {now: at, phase: "idle", weather: sky, timers: []timer.Countdown{{Left: 272 * time.Second, Total: 600 * time.Second, Active: true}}},
 		"menu-weather":         {now: at, phase: "idle", weather: sky, menuOpen: true, menuMode: modeMain, menuSel: 4, menuRot: restFor(4, len(mainItems))},
 		"weather":              {now: at, phase: "idle", weather: sky, forecast: week, menuOpen: true, menuMode: modeWeather},
@@ -106,6 +124,8 @@ func TestRoundScenesDraw(t *testing.T) {
 		"nowplaying-paused": {now: at, phase: "idle", nowPlaying: true, paused: true, radio: home.Radio{Chosen: "Morning News"}},
 		"nowplaying-music-assistant": {now: at, phase: "idle", nowPlaying: true, playing: true,
 			radio: home.Radio{Playing: true, Now: "Music Assistant", Title: "Some Jazz", Artist: "The Quartet", Music: true}},
+		"nowplaying-music-assistant-radio": {now: at, phase: "idle", nowPlaying: true, playing: true,
+			radio: home.Radio{Playing: true, Now: "Music Assistant  ·  YES 933", Title: "Take It Easy", Artist: "Eagles", Music: true}},
 		"radio-list":    {now: at, phase: "idle", playing: true, menuOpen: true, menuMode: modeRadio, radioSel: 2, radio: home.Radio{Configured: true, Source: "local", Sources: 2, Now: "KXYZ 101.1", Stations: []string{"KAAA 90.1", "KXYZ 101.1", "The Mountain 99.5 Classic Rock and More", "KBBB 104.3"}}},
 		"radar-loading": {now: at, phase: "idle", menuOpen: true, menuMode: modeWeather, radarOn: true, radar: home.RadarView{Loading: true}},
 		"radar":         {now: at, phase: "idle", menuOpen: true, menuMode: modeWeather, radarOn: true, radar: home.RadarView{Frames: []home.RadarFrame{{Image: testPicture(), At: at}}}},
@@ -124,8 +144,26 @@ func TestRoundScenesDraw(t *testing.T) {
 		"menu":          {now: at, phase: "idle", volume: 12, menuOpen: true, menuMode: modeMain, menuSel: 0, menuRot: restFor(0, len(mainItems))},
 		"menu-timers":   {now: at, phase: "idle", menuOpen: true, menuMode: modeMain, menuSel: 6, menuRot: restFor(6, len(mainItems)) + 0.3, timers: []timer.Countdown{{Left: 272 * time.Second, Total: 600 * time.Second, Active: true}}},
 		"jog-volume":    {now: at, phase: "idle", menuOpen: true, menuMode: modeVolume, volume: 14, maxVolume: 30},
-		"setup-ask":     {now: at, phase: "idle", setupAsking: true},
-		"announcement":  {now: at, phase: "idle", showAnnouncement: true, announcement: announce.Message{From: "Guest's Desk", Text: "dinner is ready, come down"}},
+		// Now Playing's volume ring, from the speaker beside the picture (#825): another room's player
+		// followed, named, its level a percentage; and this device's own, in its steps.
+		"nowplaying-volume": {now: at, phase: "idle", menuOpen: true, menuMode: modeMusicVolume, volume: 43, maxVolume: 100,
+			volTarget: volumeTarget{followed: true, name: "Kitchen", level: 0.43}},
+		"nowplaying-volume-device": {now: at, phase: "idle", menuOpen: true, menuMode: modeMusicVolume, volume: 14, maxVolume: 30,
+			volTarget: volumeTarget{level: 14.0 / 30}},
+		"setup-ask": {now: at, phase: "idle", setupAsking: true},
+		"house-word-ask": {now: at, phase: "idle", setupAsking: true,
+			join: houseword.Ask{ID: "1", From: "Kitchen", Address: "192.0.2.7", Code: "042 917"}},
+		// An offer whose sender is not where the device of that name is on the network.
+		"house-word-elsewhere": {now: at, phase: "idle", setupAsking: true,
+			join: houseword.Ask{ID: "1", From: "Kitchen", Address: "192.0.2.99", Code: "042 917", Elsewhere: true}},
+		// An offer whose name two devices on the network answer to.
+		"house-word-doubled": {now: at, phase: "idle", setupAsking: true,
+			join: houseword.Ask{ID: "1", From: "Kitchen", Address: "192.0.2.7", Code: "042 917", Elsewhere: true, Doubled: true}},
+		"record-word-take": {now: at, phase: "idle", setupAsking: true,
+			takes: takes.Card{ID: 2, Phase: takes.Recording, Run: true, Take: 7, Of: 20, Gap: 3 * time.Second, Listening: true}},
+		"record-word-again": {now: at, phase: "idle", setupAsking: true,
+			takes: takes.Card{ID: 2, Phase: takes.Recording, Run: true, Take: 7, Of: 20, Gap: 3 * time.Second, Missed: true}},
+		"announcement": {now: at, phase: "idle", showAnnouncement: true, announcement: announce.Message{From: "Guest's Desk", Text: "dinner is ready, come down"}},
 		"announcement-voice": {now: at, phase: "idle", showAnnouncement: true,
 			announcement: announce.Message{From: "Laundry Room"}},
 		"notification": {now: at, phase: "idle", weather: sky, showNotification: true,
@@ -134,9 +172,9 @@ func TestRoundScenesDraw(t *testing.T) {
 			showNotification: true, notification: notify.Notification{Kind: notify.Text, Title: "Washer", Message: "The washing machine is done"}},
 		// The device's own notes (home/hint.go): a station Home Assistant never started, the star refused.
 		"notification-radio-hint": {now: at, phase: "idle", weather: sky, showNotification: true,
-			notification: notify.Notification{Kind: notify.Text, Title: "Radio", Message: home.NoStartHint, Own: true}},
+			notification: notify.Notification{Kind: notify.Text, Title: "Radio", Message: home.HintText(home.NoStartHint), Own: true}},
 		"notification-favorite-hint": {now: at, phase: "idle", weather: sky, showNotification: true,
-			notification: notify.Notification{Kind: notify.Text, Title: "Favorites", Message: home.FavoriteHint, Own: true}},
+			notification: notify.Notification{Kind: notify.Text, Title: "Favorites", Message: home.HintText(home.FavoriteHint), Own: true}},
 		"notification-bare": {now: at, phase: "idle", showNotification: true,
 			notification: notify.Notification{Kind: notify.Text, Message: "Done"}},
 		"notification-longest": {now: at, phase: "idle", showNotification: true,
@@ -362,5 +400,19 @@ func TestIdleRingHidden(t *testing.T) {
 	countdown := []timer.Countdown{{Left: 30 * time.Second, Total: time.Minute}}
 	if got := rimAt(roundScene{now: at, phase: "idle", noIdleRing: true, timers: countdown}); got == colBackground {
 		t.Errorf("a timer's rim was hidden with the idle ring")
+	}
+}
+
+// On the Spot's 330 px label row, a compound source like "Music Assistant  ·  YES 933" would clip
+// the station off the end, so musicLabel falls back to only the station after the last separator.
+func TestSpotMusicLabelFallsBackToStation(t *testing.T) {
+	previewFont(t)
+	r := newRoundRenderer(image.NewRGBA(image.Rect(0, 0, side, side)))
+
+	if got, want := r.musicLabel("PLAYING", "Music Assistant  ·  YES 933"), "PLAYING · YES 933"; got != want {
+		t.Errorf("musicLabel(compound) = %q, want %q", got, want)
+	}
+	if got, want := r.musicLabel("PLAYING", "Music Assistant"), "PLAYING · MUSIC ASSISTANT"; got != want {
+		t.Errorf("musicLabel(plain) = %q, want %q", got, want)
 	}
 }

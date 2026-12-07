@@ -7,7 +7,6 @@ import (
 	"net"
 	"os"
 	"strings"
-	"syscall"
 	"time"
 
 	"github.com/HuskerMinion/techo5/echod/internal/config"
@@ -27,7 +26,7 @@ import (
 // interface listing.
 func (d *Display) gather(s scene, restartArm time.Time) settings {
 	d.mu.Lock()
-	st := settings{cat: d.cat, picker: d.picker, cardScroll: d.cardScroll, pickScroll: d.pickScroll, checking: d.checking, colors: d.colors, folder: d.folder, brightness: d.ceiling, auto: d.autoOn, now: s.now, restartArm: restartArm, forgetArm: d.forgetArm}
+	st := settings{cat: d.cat, picker: d.picker, cardScroll: d.cardScroll, pickScroll: d.pickScroll, checking: d.checking, colors: d.colors, folder: d.folder, brightness: d.ceiling, auto: d.autoOn, now: s.now, restartArm: restartArm, forgetArm: d.forgetArm, forgetInAddr: d.forgetInAddr, forgetInArm: d.forgetInArm}
 	d.mu.Unlock()
 	if st.brightness == 0 {
 		st.brightness = config.DefaultScreenBrightness
@@ -60,7 +59,10 @@ func (d *Display) gather(s scene, restartArm time.Time) settings {
 	st.wifiOK = wifi.Available()
 	if st.wifiOK {
 		if wifi.AddressSupported() {
-			st.addressSet = wifi.LoadAddress().String()
+			st.addressSet = tr("ui_address_mode_automatic")
+			if a := wifi.LoadAddress(); a.Fixed {
+				st.addressSet = a.String()
+			}
 		}
 	}
 	st.btProxy = bluetooth.Get().Enabled()
@@ -68,6 +70,11 @@ func (d *Display) gather(s scene, restartArm time.Time) settings {
 	st.address = address()
 	if !wifi.Available() {
 		st.wifi = st.address
+		if st.address != "" && st.address != "-" {
+			st.wifiName = tr("wifi_connected")
+		} else {
+			st.wifiName = tr("not_connected")
+		}
 	}
 	st.sendspin = sendspin.Get().Enabled()
 	st.insecureTLS = c.Diag.InsecureTLS
@@ -110,12 +117,9 @@ func stackAddress() string {
 }
 
 // restart reboots the device the plain way; the slot store and the daemon's state are on disk
-// already, so nothing needs saying goodbye to.
+// already, and what waits in memory (the wake clips) is saved first (bootreason.Reboot).
 func restart() {
-	bootreason.Mark(bootreason.Restart)
-	syscall.Sync()
-	if err := syscall.Reboot(syscall.LINUX_REBOOT_CMD_RESTART); err != nil {
-		bootreason.Unmark()
+	if err := bootreason.Reboot(bootreason.Restart); err != nil {
 		slog.Error("restart failed", "err", err)
 	}
 }

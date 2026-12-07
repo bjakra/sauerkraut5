@@ -23,7 +23,7 @@ listens; answer **Allow** for private networks.
 
 ## Set up the deck
 
-On the device's setup page, **Screen & Photos → Deck**:
+On the device's setup page, **Screen → Deck**:
 
 1. **OBS address**: your computer's address, like `192.168.1.20` (add `:4456` if you changed the
    port). Then the password, and **Save**. The line under it says **Connected** once OBS answers.
@@ -44,7 +44,7 @@ On the device's setup page, **Screen & Photos → Deck**:
 - **Open it** with a swipe up from the bottom edge of the clock: start right at the bottom of the
   screen. Once a deck has buttons, a swipe up that starts there opens it; anywhere else, and on the
   now-playing and weather pages, a swipe up is still the volume (unless **Swipe for volume** is off).
-  You can also set **Tap on the clock** to **Deck** (setup page, Screen & Photos, or Settings →
+  You can also set **Tap on the clock** to **Deck** (setup page, Screen, or Settings →
   Display on the device).
 - **Press** a button. It lights up and sinks while the press goes out, and turns red for a moment if
   it failed.
@@ -54,6 +54,13 @@ On the device's setup page, **Screen & Photos → Deck**:
 
 Home Assistant can press a button too, with the `deck_press` action
 ([Actions](actions.md#press-a-deck-button)).
+
+### From an app
+
+An app on your computer can read the deck and set its pages through the device's signed remote API
+([The Deck over the API](setup.md#the-deck-over-the-api)). It can set OBS buttons and buttons that open
+an app your computer's Deck agent lists; buttons that press keys, type or run a script are set on the
+setup page only, and the API leaves them as they are.
 
 ## Computer buttons
 
@@ -80,7 +87,7 @@ for Windows, macOS and Linux.
 
    Each file is built by GitHub from the release's own source; check one with
    `gh attestation verify <file> --repo HuskerMinion/techo5`.
-2. On the Show's setup page, **Screen & Photos → Deck → Computers**: **Look for computers**, pick
+2. On the Show's setup page, **Screen → Deck → Computers**: **Look for computers**, pick
    yours (or type its address), type the key, and **Pair**. It says **Connected** with how many
    apps and scripts it found.
 3. On a page, give a button a **Computer** action and pick the computer:
@@ -119,6 +126,11 @@ Until then the agent's window says what's missing, and the setup page says it ca
 there yet. macOS also asks the first time the agent goes on the
 network: allow it. All keys work except Print Screen and F21 to F24, which Mac keyboards don't
 have; `cmd` is the Command key.
+
+To keep the agent in the menu bar rather than a Terminal window,
+[TECHO5 Deck for macOS](https://github.com/aptonline/Techo5-Deck-Menu) is a community app (MIT
+licensed, not made by this project) that downloads the agent from this project's releases, checks
+it, starts it with the Mac, and includes a native Deck page and button editor over the remote API.
 
 ### Linux
 

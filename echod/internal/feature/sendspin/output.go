@@ -14,6 +14,7 @@ import (
 
 	ssync "github.com/Sendspin/sendspin-go/pkg/sync"
 
+	"github.com/HuskerMinion/techo5/echod/internal/config"
 	"github.com/HuskerMinion/techo5/echod/internal/feature/media"
 	"github.com/HuskerMinion/techo5/echod/internal/hardware/speaker"
 )
@@ -67,12 +68,17 @@ type out struct {
 	// gain is what frames are multiplied by now and target what a duck has asked for: gain moves toward
 	// it over duckRamp, as media's stream does, since a jump of 15 dB either way is heard as a step (#509).
 	gain, target float32
+	// duckDB and lowerDB are what target is made of: a duck, and the level an alarm's music is held at
+	// as it comes up (Lower), in dB under full.
+	duckDB, lowerDB int
 	// level is the stream's own volume on top of gain, for a protocol whose server sets a client's
 	// volume without it being the device's (Snapcast); 1 for Sendspin, which moves the device's.
 	level float32
 
 	// pcm holds frames from base onward. played is where the card has got to, which is what decides
-	// whether a chunk is late — base only says what we happen to be holding.
+	// whether a chunk is late — base only says what we happen to be holding. Frames leave from the
+	// front by slicing, never by moving the rest down: with seconds queued that is megabytes every
+	// period, under mu, on the audio thread (#801). An append past the end copies only what is left.
 	base   uint64
 	played uint64
 	pcm    []int16
@@ -83,6 +89,12 @@ type out struct {
 	anchored bool
 	frame    uint64
 	at       int64
+
+	// delay is the room's static playback delay in frames: audio is placed that much later than the
+	// server's timestamp asks for, to match a slower player. It is on the placement only. frame and
+	// the drift loop stay in terms of what the server clock says is heard now, which is the card's
+	// position, so the delay never reads as an error to correct.
+	delay int64
 
 	// drift is the smoothed error between the frame being heard and the frame the server clock wants,
 	// in frames, positive when the room is playing early. corrected counts frames repeated (positive)
@@ -102,6 +114,7 @@ type out struct {
 
 var (
 	_ speaker.Producer = (*out)(nil)
+	_ speaker.Lowerer  = (*out)(nil)
 	_ speaker.Source   = (*out)(nil)
 )
 
@@ -128,9 +141,14 @@ func (o *out) open(sampleRate, channels, bitDepth int) error {
 
 	o.mu.Lock()
 	o.ready = true
+	held := o.held
 	o.mu.Unlock()
 
-	o.p.Attach(o)
+	// Not while stood down: a new stream/start without an end, during a cast, would take the speaker's
+	// one slot and leave the cast silent. Resume takes it back when the hold ends.
+	if !held {
+		o.p.Attach(o)
+	}
 	return nil
 }
 
@@ -157,7 +175,7 @@ func (o *out) write(at int64, samples []int16) {
 		return
 	}
 
-	frame := o.frameFor(at)
+	frame := o.frameFor(at) + uint64(o.delay)
 	if frame > o.played && frame-o.played > holdMax {
 		o.dropped.Add(1)
 		return
@@ -234,7 +252,7 @@ func (o *out) Render(from uint64, buf []int16) {
 		if gone := int((from - o.base) * speaker.Channels); gone >= len(o.pcm) {
 			o.pcm = o.pcm[:0]
 		} else {
-			o.pcm = append(o.pcm[:0], o.pcm[gone:]...)
+			o.pcm = o.pcm[gone:]
 		}
 	}
 	if from > o.base {
@@ -326,7 +344,7 @@ func (o *out) correct(from uint64) {
 		slog.Info("sendspin snapped later", "ms", n*1000/speaker.Rate)
 	case o.drift < -snapBand:
 		n := min(int(-o.drift), len(o.pcm)/speaker.Channels-1)
-		o.pcm = append(o.pcm[:0], o.pcm[n*speaker.Channels:]...)
+		o.pcm = o.pcm[n*speaker.Channels:]
 		o.frame -= uint64(n)
 		o.corrected -= int64(n)
 		o.drift = 0
@@ -341,12 +359,32 @@ func (o *out) correct(from uint64) {
 		o.corrected++
 	case o.drift < -driftBand:
 		// Late: skip the first frame.
-		n := copy(o.pcm, o.pcm[speaker.Channels:])
-		o.pcm = o.pcm[:n]
+		o.pcm = o.pcm[speaker.Channels:]
 		o.frame--
 		o.drift++
 		o.corrected--
 	}
+}
+
+// setDelay holds the room back by ms against the server's schedule, now: what is queued moves with it.
+// A longer delay puts silence in front of what is queued, a shorter one takes the front off it, which
+// is a skip forward of the difference, and what arrives next is placed at the new delay either way.
+func (o *out) setDelay(ms int) {
+	n := int64(config.SendspinDelay(ms)) * speaker.Rate / 1000
+
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	d := n - o.delay
+	o.delay = n
+	if d == 0 || len(o.pcm) == 0 {
+		return
+	}
+	if d > 0 {
+		o.pcm = append(make([]int16, int(d)*speaker.Channels), o.pcm...)
+		return
+	}
+	drop := min(int(-d), len(o.pcm)/speaker.Channels)
+	o.pcm = o.pcm[drop*speaker.Channels:]
 }
 
 // position is the next frame to go to the card and how long until it is heard: the card's word for
@@ -418,21 +456,39 @@ func (o *out) Suspend() {
 func (o *out) Resume() {
 	o.mu.Lock()
 	o.held = false
+	ready := o.ready
 	o.mu.Unlock()
+	// A cast (or anything else that attached while this was stood down) took the speaker's one source
+	// slot and cleared it when it ended: take it back, or the music carries on in silence.
+	if ready {
+		o.p.Attach(o)
+	}
 	slog.Info("sendspin resume", "queued_ms", o.queuedMs())
 }
 
 // Duck always quietens, never pauses, whatever config.Media.OnTurn says: a hole in one room of a
 // whole-house stream is worse, and the canceller keeps a live reference.
 func (o *out) Duck(db int) {
-	gain := float32(1)
-	if db < 0 {
-		gain = float32(math.Pow(10, float64(db)/20))
-	}
-
 	o.mu.Lock()
-	o.target = gain
+	o.duckDB = min(db, 0)
+	o.target = dbGain(o.duckDB + o.lowerDB)
 	o.mu.Unlock()
+}
+
+// Lower implements speaker.Lowerer: the room is held db under full, apart from any duck (#651).
+func (o *out) Lower(db int) {
+	o.mu.Lock()
+	o.lowerDB = min(db, 0)
+	o.target = dbGain(o.duckDB + o.lowerDB)
+	o.mu.Unlock()
+}
+
+// dbGain is db under full as a gain, 1 for none.
+func dbGain(db int) float32 {
+	if db >= 0 {
+		return 1
+	}
+	return float32(math.Pow(10, float64(db)/20))
 }
 
 // Requeue has nothing to do: the level is applied as frames are rendered, so none are waiting at the

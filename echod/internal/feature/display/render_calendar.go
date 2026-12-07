@@ -6,14 +6,13 @@ import (
 	"fmt"
 	"image"
 	"image/color"
-	"strconv"
 	"strings"
 	"time"
 
-	"golang.org/x/image/font"
-
+	"github.com/HuskerMinion/techo5/echod/internal/feature/home"
 	"github.com/HuskerMinion/techo5/echod/internal/lib/hass"
 	"github.com/HuskerMinion/techo5/echod/internal/lib/locale"
+	"golang.org/x/image/font"
 )
 
 // The calendar page (docs/calendar-and-night-plan.md): the month as a grid with each day's events on
@@ -46,9 +45,43 @@ type calendarView struct {
 	now       time.Time
 	// forecast is the coming days' weather, for the days' headings; none with the weather switch off.
 	forecast []hass.Day
+	// trouble is why the events have not been read, when it is more than a read still under way.
+	trouble home.CalendarTrouble
 }
 
 func (v calendarView) color(cal string) color.RGBA { return calendarColor(v.order, cal) }
+
+// calTrouble says, in a box at the middle of area, why the page has no events to show, when it is more
+// than a read still under way: no token to read them with, or every calendar failed (techo5#791). It
+// is whether it said so.
+func (r *renderer) calTrouble(v calendarView, area image.Rectangle) bool {
+	var msg string
+	switch {
+	case v.loaded:
+		return false
+	case v.trouble == home.CalendarNoAccess:
+		msg = tr("calendar_needs_a_token")
+	case v.trouble == home.CalendarFailed:
+		msg = tr("calendar_read_failed")
+	default:
+		return false
+	}
+	face, lineH, pad := r.small, r.s(42), r.s(28)
+	w := min(area.Dx()-r.s(32), r.s(640))
+	lines := r.calWrap(face, msg, w-2*pad)
+	h := len(lines)*lineH + 2*pad - r.s(6)
+	x, y := area.Min.X+(area.Dx()-w)/2, area.Min.Y+(area.Dy()-h)/2
+	box := image.Rect(x, y, x+w, y+h)
+	fill := color.RGBA{walnut.R/2 + 20, walnut.G/2 + 20, walnut.B/2 + 20, 255}
+	if !dark() {
+		fill = shift(walnut, -10)
+	}
+	r.roundRect(box, r.s(18), fill)
+	for i, line := range lines {
+		r.text(face, line, box.Min.X+(w-r.width(face, line))/2, box.Min.Y+pad+r.s(28)+i*lineH, cream)
+	}
+	return true
+}
 
 func (v calendarView) name(cal string) string {
 	if n := v.names[cal]; n != "" {
@@ -119,9 +152,16 @@ func (r *renderer) calendarPage(s scene) {
 	if !l.weather {
 		v.forecast = nil
 	}
+	// Under an open window a finger is on the window, or beside it, where a tap only closes it: the
+	// page under it shows no press (pressCalendar).
+	chips := v.chipsOpen && len(v.order) > 1
+	press := r.press.on
+	r.press.on = press && !chips && v.detail == nil
 	switch {
 	case !v.day.IsZero() && v.week && l.week:
+		restore := r.calendarFaces()
 		r.calendarWeek(v, l)
+		restore()
 	case !v.day.IsZero() && l.timeline:
 		r.calendarTimeline(v, l)
 	case !v.day.IsZero():
@@ -131,14 +171,20 @@ func (r *renderer) calendarPage(s scene) {
 	case v.agenda:
 		r.calendarAgenda(v)
 	default:
+		restore := r.calendarFaces()
 		r.calendarMonth(v, l)
+		restore()
 	}
-	if v.chipsOpen && len(v.order) > 1 {
+	if chips {
+		r.press.on = press && v.detail == nil
 		r.calChipsList(v)
 	}
 	if v.detail != nil {
+		r.press.on = press
 		r.calendarDetail(v, *v.detail)
 	}
+	r.press.on = press
+	r.pressCalendar()
 }
 
 // calArrowIcon is the size the header's chevrons are drawn at. The program's icon buttons draw the
@@ -189,6 +235,9 @@ func (r *renderer) calendarDay(v calendarView) {
 	evs := eventsOn(v.events, v.day)
 	top := r.margin + r.s(74)
 	if len(evs) == 0 {
+		if r.calTrouble(v, image.Rect(0, top, r.w, r.h)) {
+			return
+		}
 		msg := tr("ui_nothing_on_this_day")
 		if !v.loaded {
 			msg = tr("reading_the_calendar")
@@ -213,10 +262,10 @@ func (r *renderer) calendarDay(v calendarView) {
 	}
 	// More than fits: a swipe up or down moves through them, and the corners say there are more.
 	if first > 0 {
-		r.text(r.tiny, "▲ "+strconv.Itoa(first)+" more", r.w-r.margin-r.s(130), top-r.s(8), amber)
+		r.text(r.tiny, "▲ "+fmt.Sprintf(tr("ui_cal_n_more"), first), r.w-r.margin-r.s(130), top-r.s(8), amber)
 	}
 	if rest := len(evs) - first - len(shown); rest > 0 {
-		label := "▼ " + strconv.Itoa(rest) + " more"
+		label := "▼ " + fmt.Sprintf(tr("ui_cal_n_more"), rest)
 		r.text(r.tiny, label, r.w-r.margin-r.width(r.tiny, label), r.h-r.s(4), amber)
 	}
 }
@@ -295,6 +344,9 @@ func (r *renderer) calendarAgenda(v calendarView) {
 	r.calAgendaStep = max(r.calendarDayRows()-1, 1)
 	r.calMu.Unlock()
 	if len(rows) == 0 {
+		if r.calTrouble(v, image.Rect(0, top, r.w, r.h)) {
+			return
+		}
 		msg := tr("nothing_in_the_next_two_weeks")
 		if !v.loaded {
 			msg = tr("reading_the_calendar")
@@ -328,10 +380,11 @@ func (r *renderer) calendarAgenda(v calendarView) {
 	}
 	// More than fits: a swipe up or down moves through them, and the corners say there are more.
 	if first > 0 {
-		r.text(r.tiny, "▲ more", r.w-r.margin-r.s(130), top-r.s(8), amber)
+		label := "▲ " + tr("ui_cal_more")
+		r.text(r.tiny, label, min(r.w-r.margin-r.s(130), r.w-r.margin-r.width(r.tiny, label)), top-r.s(8), amber)
 	}
 	if last < len(rows) {
-		label := "▼ more"
+		label := "▼ " + tr("ui_cal_more")
 		r.text(r.tiny, label, r.w-r.margin-r.width(r.tiny, label), r.h-r.s(4), amber)
 	}
 }
@@ -358,17 +411,17 @@ func eventWhen(e hass.Event, day time.Time) string {
 		if sameDay(e.Start, last) || !last.After(e.Start) {
 			return tr("all_day")
 		}
-		return "All day, " + e.Start.Format("Jan 2") + " – " + last.Format("Jan 2")
+		return fmt.Sprintf(tr("ui_cal_all_day_s"), locale.ShortMonthDay(e.Start, screenLang())+" – "+locale.ShortMonthDay(last, screenLang()))
 	}
 	if !e.End.After(e.Start) {
 		return clockText(e.Start)
 	}
 	from, to := clockText(e.Start), clockText(e.End)
 	if !sameDay(e.Start, day) {
-		from = e.Start.Format("Jan 2") + " " + from
+		from = locale.ShortMonthDay(e.Start, screenLang()) + " " + from
 	}
 	if !sameDay(e.End, day) {
-		to = e.End.Format("Jan 2") + " " + to
+		to = locale.ShortMonthDay(e.End, screenLang()) + " " + to
 	}
 	return from + " – " + to
 }
@@ -378,18 +431,18 @@ func eventWhenFull(e hass.Event) (day, at string) {
 	if e.AllDay {
 		last := e.End.AddDate(0, 0, -1)
 		if !last.After(e.Start) {
-			return e.Start.Format("Monday, January 2"), tr("all_day")
+			return locale.LongDate(e.Start, screenLang()), tr("all_day")
 		}
-		return e.Start.Format("Mon, Jan 2") + " – " + last.Format("Mon, Jan 2"), tr("all_day")
+		return locale.ShortDate(e.Start, screenLang()) + " – " + locale.ShortDate(last, screenLang()), tr("all_day")
 	}
 	if !e.End.After(e.Start) {
-		return e.Start.Format("Monday, January 2"), clockText(e.Start)
+		return locale.LongDate(e.Start, screenLang()), clockText(e.Start)
 	}
 	if sameDay(e.Start, e.End) {
-		return e.Start.Format("Monday, January 2"), clockText(e.Start) + " – " + clockText(e.End)
+		return locale.LongDate(e.Start, screenLang()), clockText(e.Start) + " – " + clockText(e.End)
 	}
-	return fmt.Sprintf("%s %s –", e.Start.Format("Mon, Jan 2"), clockText(e.Start)),
-		fmt.Sprintf("%s %s", e.End.Format("Mon, Jan 2"), clockText(e.End))
+	return fmt.Sprintf("%s %s –", locale.ShortDate(e.Start, screenLang()), clockText(e.Start)),
+		fmt.Sprintf("%s %s", locale.ShortDate(e.End, screenLang()), clockText(e.End))
 }
 
 // calendarDetail is one event's window: the title, when, the calendar, and the location and the

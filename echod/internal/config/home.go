@@ -1,6 +1,7 @@
 package config
 
 import (
+	"fmt"
 	"maps"
 	"slices"
 	"strings"
@@ -80,6 +81,13 @@ type Home struct {
 	// Go2RTC is a go2rtc server whose streams are cameras on the list (feature/home/go2rtc.go).
 	Go2RTC Go2RTC `json:"go2rtc,omitempty"`
 
+	// SunriseEntity and SunsetEntity are Home Assistant timestamp sensors whose times stand in for the
+	// sunrise and sunset worked out from home's place (feature/home/sun.go), for a house whose hills or
+	// buildings hide the sun well after it is up (#747): the Sun clock style, the night sky and the
+	// weather art follow them. Empty, or a sensor with no time for today, is the worked-out time.
+	SunriseEntity string `json:"sunrise_entity,omitempty"`
+	SunsetEntity  string `json:"sunset_entity,omitempty"`
+
 	// Glance are Home Assistant entities shown as chips along the foot of the clock page, each only
 	// while it has something to say (feature/home/glance.go), in the order given.
 	Glance []string `json:"glance,omitempty"`
@@ -99,6 +107,10 @@ type Home struct {
 	// DropIn lets an intercom call from another device in the house connect by itself after a chime,
 	// with nobody answering. Off unless somebody turns it on: it is a way to listen in on a room.
 	DropIn bool `json:"drop_in,omitempty"`
+
+	// IntercomAutoAnswerDelay is the optional delay in seconds before an authorized Drop In.
+	// Zero preserves immediate Drop In after the warning chime.
+	IntercomAutoAnswerDelay int `json:"intercom_auto_answer_delay,omitempty"`
 
 	// RingSound is how a call rings here, one of the phone's ring sounds; empty is the first of them.
 	RingSound string `json:"ring_sound,omitempty"`
@@ -134,14 +146,14 @@ type Home struct {
 	// automatic, which is the NWS when home is in the lower 48 and RainViewer anywhere else.
 	RadarSource string `json:"radar_source,omitempty"`
 
-	// AlertsOff turns the National Weather Service's alerts off (they are on for a device with a
-	// screen in the U.S.): no badge, no pills, no fetching.
+	// AlertsOff turns the weather alerts off (they are on for a device with a screen in the U.S. and
+	// in Europe): no badge, no pills, no fetching.
 	AlertsOff bool `json:"alerts_off,omitempty"`
 
 	// CameraSound plays a camera's own audio on this device while its view is up: the yard or the
 	// street, in the room. Off unless somebody asks for it — a device that starts making the
 	// outside's noise unasked is a device people turn off — and the home_show_camera_sound action
-	// can ask for it, or refuse it, for one view whatever this says.
+	// can ask for it, refuse it, or ask for it muted, for one view whatever this says.
 	CameraSound bool `json:"camera_sound,omitempty"`
 
 	// CameraLive shows a camera Home Assistant can stream as live video, decoded on the device, with its
@@ -173,9 +185,20 @@ type Slideshow struct {
 	// Background mode, which always shows the ordinary idle page's own clock.
 	Overlay string `json:"overlay,omitempty"`
 
+	// OverlayAt is where the Screensaver's clock sits: empty for where each size always sat (the top for
+	// Small and Medium, the middle for Normal), SlideshowAtCenter, or
+	// SlideshowAtBottom. The photo's date and place go to the other side of the screen from the clock
+	// (#573).
+	OverlayAt string `json:"overlay_at,omitempty"`
+
 	// Weather shows the sky's icon and the temperature with the Screensaver's clock (#502). Not with
 	// the clock off: a photo alone stays a photo alone.
 	Weather bool `json:"weather,omitempty"`
+
+	// Countdown draws how much of a photo's time has gone over the Screensaver's photo (#656): a thin
+	// line along the foot of the Show's screen, a thin ring round the Spot's, filling until the next
+	// photo. Off is the photo with nothing of the kind.
+	Countdown bool `json:"countdown,omitempty"`
 
 	// IdleMinutes is how long Screensaver mode waits for, zero for the default
 	// (SlideshowIdleDefault). Unused in Background mode.
@@ -327,6 +350,12 @@ const (
 	SlideshowOverlayMedium = "medium" // between the two: readable across a room, the photo still seen (#502)
 )
 
+// Where the screensaver's clock is on the screen (Slideshow.OverlayAt). Empty is the top.
+const (
+	SlideshowAtCenter = "center"
+	SlideshowAtBottom = "bottom"
+)
+
 func defaultHome() Home {
 	return Home{Radio: Radio{Field: "station", SpeakerField: "speaker"}}
 }
@@ -377,6 +406,19 @@ func (w HomeWriter) HouseWord(v string) error {
 
 func (w HomeWriter) DropIn(v bool) error {
 	return w.st.Update(func(c *Config) { c.Home.DropIn = v })
+}
+
+func (w HomeWriter) IntercomAutoAnswerDelay(v int) error {
+	switch v {
+	case 0, 2, 3, 5, 10, 15:
+		// Valid delay.
+	default:
+		return fmt.Errorf("invalid Drop In answer delay: %d", v)
+	}
+
+	return w.st.Update(func(c *Config) {
+		c.Home.IntercomAutoAnswerDelay = v
+	})
 }
 
 func (w HomeWriter) RingSound(v string) error {
@@ -462,6 +504,11 @@ func (w HomeWriter) RadarSource(source string) error {
 
 func (w HomeWriter) RadioSource(source string) error {
 	return w.st.Update(func(c *Config) { c.Home.RadioSource = source })
+}
+
+// SunEntities sets the sensors sunrise and sunset are taken from, empty for the worked-out times.
+func (w HomeWriter) SunEntities(rise, set string) error {
+	return w.st.Update(func(c *Config) { c.Home.SunriseEntity, c.Home.SunsetEntity = rise, set })
 }
 
 func (w HomeWriter) Glance(entities []string) error {

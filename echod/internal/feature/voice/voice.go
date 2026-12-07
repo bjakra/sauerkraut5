@@ -28,6 +28,7 @@ import (
 	"github.com/HuskerMinion/techo5/echod/internal/feature/phone"
 	"github.com/HuskerMinion/techo5/echod/internal/feature/ring"
 	"github.com/HuskerMinion/techo5/echod/internal/feature/timer"
+	"github.com/HuskerMinion/techo5/echod/internal/feature/video"
 	"github.com/HuskerMinion/techo5/echod/internal/feature/wakeword"
 	"github.com/HuskerMinion/techo5/echod/internal/hardware/buttons"
 	"github.com/HuskerMinion/techo5/echod/internal/hardware/led"
@@ -40,12 +41,85 @@ func init() {
 }
 
 // Features is what the device claims it can do with a voice pipeline. Announce and
-// StartConversation go together and both need a media player, which this device has.
+// StartConversation go together and both need a media player, which this device has. Multichannel
+// audio is a turn's microphones on two channels, leveled and as heard, for Home Assistant to choose
+// between by what its speech-to-text prefers (assist.go).
 const Features = esphome.DefaultVoiceFeatures |
 	esphome.FeatureSpeaker |
 	esphome.FeatureAnnounce |
 	esphome.FeatureStartConversation |
-	esphome.FeatureTimers
+	esphome.FeatureTimers |
+	esphome.FeatureMultiChannelAudio
+
+// FeaturesFor is Features as offered to Home Assistant: without the speaker flag, unless streamed asks
+// for replies over the API.
+//
+// The speaker flag is what has Home Assistant stream the reply over the API, and with it Home Assistant
+// also makes the reply as 16 kHz mono WAV, whatever the device's media player asks for (#715): the band
+// of a telephone, on this speaker as on a better one in another room. Without the flag Home Assistant
+// makes the reply in the media player's announcement format (media.FormatsFor), the card's full rate,
+// and says where it is at TTS_END. A reply sent elsewhere has only ever used that url; one played here
+// is fetched from it and plays at that rate, as an announcement does (#858). Fetching starts as soon as
+// the url comes, which is before the speech is all made (Home Assistant serves it as it is written), so
+// a reply starts no later than a streamed one, which waited for its cushion. Announcements, starting a
+// conversation and timers do not depend on the flag.
+//
+// streamed is the exception: a device that could not fetch a reply from its url (urlUnreachable)
+// asks for the stream again, which reaches it over the connection it already has.
+func FeaturesFor(streamed bool) esphome.VoiceFeature {
+	if streamed {
+		return Features
+	}
+	return Features &^ esphome.FeatureSpeaker
+}
+
+// urlUnreachable is a reply this device could not fetch from the url Home Assistant gave for it: its
+// internal url not reachable from here, or a certificate refused. Until the device restarts, it asks
+// for replies over the API instead (Offer), as falling back to Streamed did when that setting was the
+// stream. It is not saved: a fixed address is tried again after a restart, which costs one reply if it
+// is still broken, rather than the device keeping the poorer replies for good.
+var urlUnreachable atomic.Bool
+
+// askReconnect has Home Assistant connect again once the device is idle; a test has its own.
+var askReconnect = func() { wakeword.ReconnectWhenIdle() }
+
+// replyURLFailed is a reply fetched from its url once it was written that failed before any audio:
+// replies are asked for over the API from the next connection, which is had once the device is idle.
+// Once until restart. Where replies play on another player, the stream would not reach it and is not
+// asked for (Wanted).
+func replyURLFailed(slot int) {
+	if urlUnreachable.Swap(true) {
+		return
+	}
+	slog.Warn("the reply could not be fetched from Home Assistant; asking for replies over the API until restart",
+		"slot", slot+1)
+	if Wanted()&esphome.FeatureSpeaker != 0 {
+		askReconnect()
+	}
+}
+
+// streamed is whether the connection being served was offered the speaker (FeaturesFor), so Home
+// Assistant streams replies over the API on it as well as giving their url. The zero value is the
+// device's usual offer, without it.
+var streamed atomic.Bool
+
+// Wanted is the voice features the device would offer a connection now: the speaker only where a
+// reply's url could not be fetched and replies play here.
+func Wanted() esphome.VoiceFeature {
+	return FeaturesFor(urlUnreachable.Load() && !config.Get().Brain.RepliesElsewhere())
+}
+
+// Offer is the voice features to tell the next connection about (Wanted). Home Assistant reads them
+// once per connection, so they are worked out afresh for each one, and what was offered is kept: until
+// the reconnect that follows a change, a turn goes by what this connection was told (streamedReplies).
+func Offer() esphome.VoiceFeature {
+	f := Wanted()
+	streamed.Store(f&esphome.FeatureSpeaker != 0)
+	return f
+}
+
+// streamedReplies is whether Home Assistant is streaming replies over the API on this connection.
+func streamedReplies() bool { return streamed.Load() }
 
 type Voice struct {
 	vs        *esphome.VoiceSatellite
@@ -107,6 +181,7 @@ func build() *Voice {
 		},
 	}
 	v.turn = newConversation(v.vs)
+	v.turn.words.Store(&active)
 	slog.Info("wake words", "ours", len(ours), "active", active)
 	warnRepeatedWord()
 
@@ -128,7 +203,9 @@ func build() *Voice {
 	// The action button is the only one where a hold means something different from a press, and what
 	// it means is the conversation's to decide. The other buttons are somebody else's listeners.
 	buttons.Get().Events.Listen(func(e buttons.Event) {
-		if e.Name != buttons.Action {
+		// A press something else has taken for the while (buttons.Claim: the sign-in on a Dot) is not
+		// the assistant's.
+		if e.Name != buttons.Action || buttons.Claimed(e) {
 			return
 		}
 		switch e.Kind {
@@ -237,7 +314,7 @@ func (v *Voice) HomeAssistant() bool { return v.vs.Subscribed() }
 // A wake word said over a ringing alarm or timer silences it first, the way a button press does:
 // whoever says it at a ringing alarm wants it quiet, and should not have to know the one word that
 // stops it. The turn goes on, over a quiet room, and "stop" in it ends the ring (see stopsRing).
-func (v *Voice) Start(slot int) { v.open(slot, false, time.Time{}) }
+func (v *Voice) Start(slot int) { v.open(slot, false, time.Time{}, wakeClarity{}, time.Time{}) }
 
 // CancelRequest is the Cancel request button: it ends a request that is running, whichever
 // assistant it is for and whatever step it is at, as a tap on the action button ends one, and like
@@ -254,11 +331,55 @@ func (v *Voice) CancelRequest() {
 
 // Woke is Start for the wake word itself, which is the one way a turn can be opened by mistake: by a
 // sound that was not the word (see Mistaken).
-func (v *Voice) Woke(slot int) { v.open(slot, true, time.Time{}) }
+func (v *Voice) Woke(slot int) { v.open(slot, true, time.Time{}, wakeClarity{}, time.Time{}) }
 
 // WokeAt is Woke for a wake word heard at at and acted on later, once the devices that heard it agreed
 // which answers (feature/nearest). The turn sends what was said in between, from the history.
-func (v *Voice) WokeAt(slot int, at time.Time) { v.open(slot, true, at) }
+func (v *Voice) WokeAt(slot int, at time.Time) { v.open(slot, true, at, wakeClarity{}, time.Time{}) }
+
+// WokeClear is WokeAt for a wake word Nearest device weighed against the other devices, having heard it
+// stand out by dB here: the turn's event reports it (#727). A wake it did not weigh has no such reading.
+func (v *Voice) WokeClear(slot int, at time.Time, dB float64) {
+	v.WokeChimed(slot, at, dB, time.Time{})
+}
+
+// WokeChimed is WokeClear for a wake word whose sound ChimeNow played as it was heard, at chimed (#727):
+// the turn opens without a second one, and times what it sends from that one. Zero chimed is WokeClear.
+func (v *Voice) WokeChimed(slot int, at time.Time, dB float64, chimed time.Time) {
+	v.open(slot, true, at, wakeClarity{dB: dB, measured: true}, chimed)
+}
+
+// ChimeNow plays the wake sound for a wake word in slot heard just now, ahead of the turn it may open,
+// and reports when, zero when it did not (#727). Nearest device calls it as it claims the word, so the
+// person hears at once that they were heard while the devices decide which of them answers; the one that
+// answers opens its turn without another sound (WokeChimed), and the others say nothing more. Nothing but
+// the sound: the screen, the ring, the ducking and Home Assistant all wait for the turn, so a device that
+// does not answer never looks like it is listening.
+//
+// It plays only where the turn would have chimed the same way as it opened, and nothing about the sound
+// waits on the decision:
+//   - not while a turn of this device's own is running: a wake word over it is claimed with a lead and
+//     opens at once if it wins (feature/nearest), and the sound would land on the reply;
+//   - not while an alarm or timer rings: the wake word that wins silences the ring as its turn opens, as
+//     a wake word always has, and only then chimes. A sound over the ring would be lost in it, and on a
+//     device that does not answer, a ring going on after a chime says the word was heard and ignored;
+//   - not for a slot that calls a contact, which makes no wake sound; nor with the microphones taken or
+//     muted, where no turn opens; nor for a slot, or in quiet hours, with no sound at all;
+//   - not for a slot after the first with no wake word to reach its pipeline by, which the turn refuses
+//     without a sound (start).
+func (v *Voice) ChimeNow(slot int) time.Time {
+	if micTaken() || ring.IsSounding() || wakeCallApplies(slot) || v.turn.Busy() || !wakeword.Tones(slot, false) {
+		return time.Time{}
+	}
+	if _, ok := v.turn.phraseFor(slot); slot > 0 && !ok {
+		return time.Time{}
+	}
+	if muted, err := mute.Get().Muted(); err == nil && muted {
+		return time.Time{}
+	}
+	wakeChime(slot, false)
+	return time.Now()
+}
 
 // CanAnswer is whether a wake word in slot would open a turn here now: an assistant is there to take it
 // (Home Assistant, or the device's own direct pipeline), the microphones are not taken by something
@@ -287,7 +408,7 @@ func (v *Voice) CanAnswer(slot int) bool {
 	return slot >= 0 && slot < len(v.ActiveWakeWords())
 }
 
-func (v *Voice) open(slot int, woke bool, at time.Time) {
+func (v *Voice) open(slot int, woke bool, at time.Time, heard wakeClarity, chimed time.Time) {
 	if micTaken() {
 		slog.Info("wake word ignored: the microphones are taken", "by", heldBy())
 		return
@@ -295,6 +416,9 @@ func (v *Voice) open(slot int, woke bool, at time.Time) {
 	silencedRing := ring.IsSounding() && ring.Silence()
 	if silencedRing {
 		slog.Info("wake word over a ring, silencing it")
+		// A ring that began after the word chimed, while the devices decided (#727), drowned that
+		// sound: the turn chimes again once it is quiet, as one over a ring always has.
+		chimed = time.Time{}
 	}
 	if woke && wakeCallApplies(slot) {
 		// The first wake over a ringing alarm only quiets it. A second can call.
@@ -307,7 +431,7 @@ func (v *Voice) open(slot int, woke bool, at time.Time) {
 		if at.IsZero() {
 			v.turn.Woke(slot)
 		} else {
-			v.turn.WokeAt(slot, at)
+			v.turn.wokeAt(slot, at, heard, chimed)
 		}
 		return
 	}
@@ -317,6 +441,13 @@ func (v *Voice) open(slot int, woke bool, at time.Time) {
 // Busy reports whether a turn is running, for anything that has to leave the speaker alone while one
 // is.
 func (v *Voice) Busy() bool { return v.turn.Busy() }
+
+// Interruptible reports whether a wake word heard now takes the turn over: thinking or replying. While
+// listening, one is part of what is being said and is ignored (conversation.start).
+func (v *Voice) Interruptible() bool {
+	p := v.turn.Phase()
+	return p == phaseThinking || p == phaseReplying
+}
 
 // Cancel stops a turn that is running, for a gesture that turned out to mean something else: the
 // second tap of a double, the way a long hold already undoes the turn its hold began.
@@ -361,7 +492,16 @@ var (
 	musicPlaying = func() bool { return media.Get().Audible() }
 	pauseMusic   = func() { media.Get().PauseAudible() }
 	releaseRing  = ring.Release
+	videoRunning = video.Running
+	stopVideo    = video.Stop
 )
+
+// shownHere is whether the screen puts up what was heard itself, a camera asked for by its name: the
+// turn is answered by it. Nil on a device without a screen. The screen installs it (SetShownHere).
+var shownHere func(heard string) bool
+
+// SetShownHere installs what the screen shows of what was heard.
+func SetShownHere(fn func(heard string) bool) { shownHere = fn }
 
 // Interrupt is the stop word.
 //
@@ -370,6 +510,17 @@ var (
 // would be worse than not listening for it at all. Nothing is playing then, so there is nothing the word
 // could sensibly mean.
 func (v *Voice) Interrupt() {
+	// "<wake word>, stop" over a video: the turn's listening screen covered it and paused it under it,
+	// so nothing sounds, and the music below cannot find it either; the video is what was meant. While
+	// the turn thinks too, as the stop word can be heard only once the speaker has finished, and
+	// canceling the turn alone would put the video back on with the question gone. A ring over the
+	// video is what is reached for first (Stop).
+	if p := v.turn.Phase(); (p == phaseListening || p == phaseThinking) && !ring.IsSounding() && videoRunning() {
+		slog.Info("stop word after the wake word: stopping the video")
+		v.turn.Cancel()
+		stopVideo()
+		return
+	}
 	// "<wake word>, stop" over music: the stop word hears "stop" while the turn the wake word opened is
 	// still listening, and it is the music that was meant, not the question that has not been asked.
 	if v.turn.Phase() == phaseListening && !ring.IsSounding() {
@@ -381,7 +532,7 @@ func (v *Voice) Interrupt() {
 		}
 	}
 	if !speaker.Sound().Busy() && !ring.IsSounding() {
-		if !musicPlaying() {
+		if !musicPlaying() && !videoRunning() {
 			// Nothing audible, but the wake light held at full after an alarm (#161) is the device
 			// plainly doing something, and stop is what somebody waking under it says to turn it off.
 			if releaseRing() {
@@ -420,6 +571,15 @@ func (v *Voice) Stop() bool {
 	// An announcement outside a turn: nothing is listening, but something is playing.
 	if sound := speaker.Sound(); sound.Busy() {
 		sound.Silence()
+		return true
+	}
+
+	// A video is stopped, not paused as music is: its sound is a track of the media player's, which
+	// a pause would hold with the picture still up, and a stop said at a video means to take it down,
+	// as the screen's own Stop does. Before the music, which would find that track.
+	if videoRunning() {
+		slog.Info("stop: ending the video")
+		stopVideo()
 		return true
 	}
 
@@ -519,7 +679,7 @@ func heldBy() string {
 func (v *Voice) OnWakeWord(load func(ids []string) []string, selected func()) {
 	v.vs.OnSetActiveWakeWords = func(ids []string) {
 		accepted := load(ids)
-		v.vs.ActiveWakeWords = accepted
+		v.setActiveWakeWords(accepted)
 
 		for slot := range wakeword.Slots {
 			id := ""
@@ -553,7 +713,7 @@ func (v *Voice) ChooseWakeWord(id string) {
 		return
 	}
 	ids := []string{id}
-	if cur := v.vs.ActiveWakeWords; len(cur) > 1 && cur[1] != id {
+	if cur := v.ActiveWakeWords(); len(cur) > 1 && cur[1] != id {
 		ids = append(ids, cur[1])
 	}
 	slog.Info("wake word chosen on the device", "id", id)
@@ -562,13 +722,27 @@ func (v *Voice) ChooseWakeWord(id string) {
 }
 
 // ActiveWakeWords is what the device is advertising as listening, by slot.
-func (v *Voice) ActiveWakeWords() []string { return v.vs.ActiveWakeWords }
+func (v *Voice) ActiveWakeWords() []string {
+	if v.turn != nil {
+		return v.turn.activeWords()
+	}
+	return v.vs.ActiveWakeWords
+}
+
+// setActiveWakeWords is what the satellite advertises, and the snapshot of it read off the connection's
+// goroutine (conversation.activeWords).
+func (v *Voice) setActiveWakeWords(ids []string) {
+	v.vs.ActiveWakeWords = ids
+	if v.turn != nil {
+		v.turn.words.Store(&ids)
+	}
+}
 
 // SetActiveWakeWords corrects what is advertised to what is actually running. The engine loads at
 // start-up rather than waiting to be told, so this is how the advertisement is reconciled with what
 // came up: anything that failed to load is not claimed.
 func (v *Voice) SetActiveWakeWords(ids []string) {
-	v.vs.ActiveWakeWords = ids
+	v.setActiveWakeWords(ids)
 	slog.Info("wake words listening", "active", ids)
 }
 

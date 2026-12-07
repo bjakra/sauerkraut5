@@ -1,0 +1,184 @@
+//go:build !panel
+
+package setup
+
+import (
+	"net/http/httptest"
+	"net/url"
+	"strings"
+	"testing"
+
+	"github.com/HuskerMinion/techo5/echod/internal/feature/addonhost"
+	"github.com/HuskerMinion/techo5/echod/internal/feature/addons"
+	"github.com/HuskerMinion/techo5/echod/pkg/addonapi"
+)
+
+// Every capability of the add-on API has its line on the consent screen, word for word: changing one
+// is a decision, and this test is where that shows.
+func TestEveryCapabilityHasItsConsentLine(t *testing.T) {
+	want := map[string]string{
+		"commands":          "Adds commands Home Assistant and voice can call: next, start cooking.",
+		"events":            "Sends events of its own to Home Assistant.",
+		"speak":             "Says words on this device.",
+		"sound":             "Plays short sounds on this device.",
+		"timers":            "Sets timers that ring on this device (silent in quiet hours).",
+		"keepawake":         "Keeps the screen on while you use it.",
+		"settings":          "Has settings of its own on this page.",
+		"entities":          "Adds entities to Home Assistant: sensor.step.",
+		"media":             "Plays video and audio from the network on this device.",
+		"screen":            "Shows a page of its own under the Add-ons tab, and a small card over the clock, which may stay over the night clock, dimmed.",
+		"screen.full":       "Can show its page on the whole screen, without the name bar; the × in its corner and a swipe down from the top always leave it.",
+		"screen.hold":       "Holds the screen on its page when Home Assistant asks, with touches going only to its page and swipes nowhere; hold both volume buttons for 5 seconds or use this page to end it.",
+		"panel":             "Takes the whole screen to run its own display, receiving touches and playing audio through this device; swipe down from the top edge, hold both volume buttons for 5 seconds, or use this page to leave it.",
+		"turn.style":        "Adds its own look for voice turns, on the screen or the light ring, shown while you talk to this device. It never sees what is said.",
+		"library.read":      "Reads the files in the folders of your network libraries that you choose for it: Your game collection; Saved games.",
+		"voice.events":      "Knows when somebody talks to this device (listening, thinking, answering), never what is said.",
+		"voice.transcripts": "Gets the words of everything said to this device, and its answers, as text: what anyone near it says to it reaches this add-on's code.",
+		"ha.read":           "Reads these from Home Assistant, as they change: light.example, weather.example (its temperature).",
+		"ha.call":           "Asks Home Assistant to run these actions, on the entities it reads and no others: light.turn_on, light.turn_off.",
+		"buttons":           "Is told when this device's buttons are pressed; the device still does what it always does.",
+		"device.state":      "Knows whether the microphones are muted, the volume, the screen, night, Do not disturb and quiet hours, and whether Home Assistant and Wi-Fi are connected, with the signal's strength.",
+		"alarms.read":       "Sees the alarms and timers set on this device.",
+	}
+	l := plexListing(true, "", false)
+	l.Version.API, l.Version.Capabilities = 1, addonapi.Capabilities
+	l.Version.Commands, l.Version.Entities = []string{"next", "start_cooking"}, []string{"sensor.step"}
+	l.Version.HARead, l.Version.HACall = []string{"light.example", "weather.example:temperature"}, []string{"light.turn_on", "light.turn_off"}
+	l.Version.Libraries = []addonapi.LibraryUse{{ID: "roms", For: "Your game collection"}, {ID: "saves", For: "Saved games"}}
+	for _, c := range addonapi.Capabilities {
+		if got := capabilityLine(c, l.Version); got != want[c] {
+			t.Errorf("%s says %q, not %q", c, got, want[c])
+		}
+	}
+	if len(want) != len(addonapi.Capabilities) {
+		t.Errorf("%d lines checked for %d capabilities", len(want), len(addonapi.Capabilities))
+	}
+	// They are on the card above the box, with the rest of what it asks.
+	w := httptest.NewRecorder()
+	addonsAvailable(w, "tok", []addons.Listing{l})
+	body := strings.Join(strings.Fields(w.Body.String()), " ")
+	for _, line := range want {
+		i := strings.Index(body, escaped(line))
+		if i < 0 || i > strings.Index(body, "Add-ons run on this device") {
+			t.Errorf("the line %q is not above the warning:\n%s", line, body)
+		}
+	}
+	// Holding the screen, the transcripts' line and what reaches into the rest of the home are in bold,
+	// as root is, and no other capability's line is.
+	for _, c := range []string{addonapi.CapScreenHold, addonapi.CapPanel, addonapi.CapVoiceTranscripts, addonapi.CapHARead, addonapi.CapHACall,
+		addonapi.CapLibraryRead} {
+		if !strings.Contains(body, "<li><strong>"+escaped(want[c])+"</strong></li>") {
+			t.Errorf("the %s line is not in bold:\n%s", c, body)
+		}
+	}
+	if n := strings.Count(body, "<li><strong>"); n != 6 {
+		t.Errorf("%d lines in bold", n)
+	}
+	// A listing without the API says nothing of it.
+	w = httptest.NewRecorder()
+	addonsAvailable(w, "tok", []addons.Listing{plexListing(true, "", false)})
+	if strings.Contains(w.Body.String(), "Home Assistant and voice") {
+		t.Error("a listing without the API shows a capability")
+	}
+}
+
+func escaped(s string) string { return strings.ReplaceAll(s, "'", "&#39;") }
+
+// An add-on's secret setting is never kept in a refused form, whatever it is called.
+func TestAnAddonsSecretIsLeftOutOfTheStash(t *testing.T) {
+	var s rejectedForms
+	s.keep("tok", "addon-settings", url.Values{addonhost.SecretPrefix + "token": {"s3cret"}, addonhost.FieldPrefix + "address": {"http://x"}, "id": {"meals"}})
+	got := s.byID["tok"].fields
+	if got.Get(addonhost.SecretPrefix+"token") != "" || got.Get(addonhost.FieldPrefix+"address") != "http://x" {
+		t.Errorf("kept %v", got)
+	}
+}
+
+// A secret is never put back in the page: its field is empty, and says whether one is set.
+func TestAnAddonsSettingsFormNeverShowsASecret(t *testing.T) {
+	schema := &addonapi.Settings{Test: true, Fields: []addonapi.Setting{
+		{Key: "address", Label: "Mealie address", Type: addonapi.TypeString, Max: 200},
+		{Key: "token", Label: "API token", Type: addonapi.TypeSecret},
+		{Key: "loud", Label: "Read aloud", Type: addonapi.TypeBool},
+		{Key: "size", Label: "Servings", Type: addonapi.TypeNumber, Min: 1, Max: 12, Step: 1},
+		{Key: "unit", Label: "Units", Type: addonapi.TypeSelect, Options: []string{"metric", "US"}},
+	}}
+	w := httptest.NewRecorder()
+	addonSettingsForm(w, "tok", "meals", schema, map[string]any{"address": "http://mealie.local", "token": "s3cret",
+		"loud": true, "size": 4.0, "unit": "US"})
+	body := w.Body.String()
+	if strings.Contains(body, "s3cret") {
+		t.Fatalf("the secret is in the page:\n%s", body)
+	}
+	for _, want := range []string{`value="addon-settings"`, `name="set_address" value="http://mealie.local" maxlength="200"`,
+		`type="password" name="secret_token" value=""`, "set; leave empty to keep it", `name="clear_token"`,
+		`name="set_loud" value="yes" checked`, `name="set_size" value="4" min="1" max="12" step="1"`,
+		`<option value="US" selected>`, `name="test" value="yes"`} {
+		if !strings.Contains(body, want) {
+			t.Errorf("lacks %q:\n%s", want, body)
+		}
+	}
+}
+
+// An update asking for a new capability says it as its consent line does.
+func TestAnUpdateSaysANewCapabilityAsItsLine(t *testing.T) {
+	got := moreWords([]string{"the speak capability", "the commands capability", "the command back", "port 4000/tcp"})
+	want := []string{"Says words on this device", "Adds commands Home Assistant and voice can call", "the command back", "port 4000/tcp"}
+	if strings.Join(got, "|") != strings.Join(want, "|") {
+		t.Errorf("said %q", got)
+	}
+	// The transcripts' line is said whole: what follows its colon is the part that must not be lost.
+	got = moreWords([]string{"the voice.transcripts capability"})
+	want = []string{"Gets the words of everything said to this device, and its answers, as text: what anyone near it says to it reaches this add-on's code"}
+	if strings.Join(got, "|") != strings.Join(want, "|") {
+		t.Errorf("said %q", got)
+	}
+}
+
+type fakeTranscriber struct{ on, words bool }
+
+func (f fakeTranscriber) Transcribing(string) bool { return f.on }
+func (f fakeTranscriber) WordsSent() bool          { return f.words }
+
+// An add-on granted transcripts says on its card, in bold, that it gets the words said to the device
+// while it is connected, or that it gets none while Send voice text is off; any other says nothing.
+func TestAnAddonGettingTheWordsSaysSo(t *testing.T) {
+	for _, c := range []struct {
+		f    fakeTranscriber
+		want string
+	}{
+		{fakeTranscriber{on: true, words: true}, "<strong>Connected, and getting the words said to this device.</strong>"},
+		{fakeTranscriber{on: true}, "<strong>Connected; it gets no words while Send voice text is off.</strong>"},
+		{fakeTranscriber{words: true}, ""},
+	} {
+		w := httptest.NewRecorder()
+		addonTranscribing(w, "meals", c.f)
+		if got := w.Body.String(); (c.want == "" && got != "") || !strings.Contains(got, c.want) {
+			t.Errorf("%+v: %q", c.f, got)
+		}
+	}
+}
+
+type fakeHolder struct{ id string }
+
+func (f fakeHolder) Holding() string { return f.id }
+
+// While an add-on holds the screen, its card on the setup page says so in bold and offers a button to
+// release the screen without stopping the add-on.
+func TestAnAddonHoldingTheScreenShowsReleaseOnItsCard(t *testing.T) {
+	w := httptest.NewRecorder()
+	addonHoldingNote(w, "meals", fakeHolder{id: "meals"})
+	addonReleaseForm(w, "tok", "meals", fakeHolder{id: "meals"})
+	body := w.Body.String()
+	for _, want := range []string{"<strong>Holding the screen on its page.</strong>", `value="addon-release"`, ">Release the screen</button>"} {
+		if !strings.Contains(body, want) {
+			t.Errorf("lacks %q:\n%s", want, body)
+		}
+	}
+	w = httptest.NewRecorder()
+	addonHoldingNote(w, "meals", fakeHolder{id: "other"})
+	addonReleaseForm(w, "tok", "meals", fakeHolder{id: "other"})
+	if w.Body.Len() != 0 {
+		t.Errorf("non-holding add-on rendered %q", w.Body.String())
+	}
+}

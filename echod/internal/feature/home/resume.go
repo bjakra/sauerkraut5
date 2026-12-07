@@ -66,6 +66,8 @@ func (f *Feature) ended(url string) {
 	if tries >= resumeTries {
 		slog.Warn("radio: the stream keeps dropping, leaving it off",
 			"station", station, "tries", tries, "within", resumeWindow)
+		// Somebody was listening to it: why it went quiet is said, once, where it was only logged.
+		f.startFailed(DroppingHint)
 		return
 	}
 
@@ -129,7 +131,16 @@ func (f *Feature) stopped() {
 		f.stationURL = ""
 		return
 	}
+	f.chosen = ""
 	f.forgetStation()
+}
+
+// StationClaiming reports whether a station was just asked for and is still waiting for its stream to
+// arrive (for example while a favorites script stops the player before starting the new stream).
+func (f *Feature) StationClaiming() bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.claiming && time.Since(f.claimAt) < f.claimFor
 }
 
 // playingOwn is a stream this device is about to play itself, for station name, through media's

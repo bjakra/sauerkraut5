@@ -5,6 +5,7 @@ import (
 	"slices"
 	"strings"
 	"time"
+	"unicode"
 )
 
 // Alarms are the device's own alarms, and the Home Assistant helpers it follows as alarms.
@@ -110,6 +111,49 @@ type Alarm struct {
 	// alarm, and at its time there is no sound and nothing to stop; the night ends instead, so the
 	// screen is back as by day until the night's next start. It always has a light (SunriseFor).
 	LightOnly bool `json:"light_only,omitempty"`
+
+	// Wake is music it wakes somebody with in place of the alarm sound (#651): a radio station or a
+	// Music Assistant favorite. None is the alarm sound, which is what every alarm had before. Only an
+	// alarm that rings uses it (Waking).
+	Wake WakeWith `json:"wake_with,omitzero"`
+}
+
+// WakeWith is music an alarm wakes somebody with.
+type WakeWith struct {
+	// Kind is WakeRadio or WakeMusic; empty is the alarm sound.
+	Kind string `json:"kind,omitempty"`
+	// Name is the station's or the favorite's name, as the lists show it.
+	Name string `json:"name,omitempty"`
+	// URI is a station's stream when the device plays it itself, or a favorite's Music Assistant URI.
+	// A Radio favorite Home Assistant plays has none: it is asked for by name.
+	URI string `json:"uri,omitempty"`
+}
+
+// The kinds of music an alarm wakes with.
+const (
+	WakeRadio = "radio"
+	WakeMusic = "music_assistant"
+)
+
+// Music is whether w is music rather than the alarm sound.
+func (w WakeWith) Music() bool { return (w.Kind == WakeRadio || w.Kind == WakeMusic) && w.Name != "" }
+
+// String is w as Home Assistant reads and writes it: "alarm_sound", "radio: <name>" or
+// "music_assistant: <name>".
+func (w WakeWith) String() string {
+	if !w.Music() {
+		return "alarm_sound"
+	}
+	return w.Kind + ": " + w.Name
+}
+
+// Waking is what an alarm wakes somebody with: its Wake, or nothing (the alarm sound) for one that
+// does not ring at all, a reminder, a silent alarm or a light-only one.
+func (a Alarm) Waking() WakeWith {
+	if a.Remind || a.Silent || a.LightOnly || !a.Wake.Music() {
+		return WakeWith{}
+	}
+	return a.Wake
 }
 
 // DateLayout is how an alarm's date is written.
@@ -231,7 +275,8 @@ const (
 
 var dayNames = [7]string{"sun", "mon", "tue", "wed", "thu", "fri", "sat"}
 
-// ParseDays reads "daily", "weekdays", "weekends", "once" or a list such as "mon,wed,fri".
+// ParseDays reads "daily", "weekdays", "weekends", "once" or a list such as "mon,wed,fri" or
+// "Mo,We,Fr".
 func ParseDays(s string) (uint8, error) {
 	s = strings.ToLower(strings.TrimSpace(s))
 	switch s {
@@ -246,13 +291,38 @@ func ParseDays(s string) (uint8, error) {
 	}
 	var days uint8
 	for _, part := range strings.FieldsFunc(s, func(r rune) bool { return r == ',' || r == ' ' }) {
-		i := slices.IndexFunc(dayNames[:], func(d string) bool { return strings.HasPrefix(part, d) })
+		// A period or semicolon a sentence left behind it ("Mon, Wed, Fri.") is not part of the name.
+		part = strings.TrimRight(part, ".;")
+		if part == "" {
+			continue
+		}
+		// A name and its longer forms ("tue", "tues", "tuesday"), or its first two letters ("tu"), which
+		// are enough to tell the seven apart: Home Assistant's own day lists are written that way (#38).
+		i := slices.IndexFunc(dayNames[:], func(d string) bool {
+			return strings.HasPrefix(part, d) || (len(part) == 2 && strings.HasPrefix(d, part))
+		})
+		// Letters only: "mon-fri" is not Monday, and a range is not something this reads.
+		if strings.ContainsFunc(part, func(r rune) bool { return !unicode.IsLetter(r) }) {
+			i = -1
+		}
 		if i < 0 {
 			return 0, fmt.Errorf("alarms: %q is not a day", part)
 		}
 		days |= 1 << i
 	}
 	return days, nil
+}
+
+// DayNames is a set of days as their short names ("sun".."sat"), in the week's order; none for an alarm
+// that rings once.
+func DayNames(days uint8) []string {
+	out := []string{}
+	for i, d := range dayNames {
+		if days&(1<<i) != 0 {
+			out = append(out, d)
+		}
+	}
+	return out
 }
 
 // DaysLabel is how a set of days reads on the screen.
@@ -278,7 +348,9 @@ func DaysLabel(days uint8) string {
 
 type AlarmsWriter struct{ st *Store }
 
-// Put adds an alarm, or replaces the one with its ID.
+// Put adds an alarm, or replaces the one with its ID. When an existing alarm's time of day changes,
+// any skipped occurrences for it are dropped, since they are stored by exact moment and no longer
+// match.
 func (w AlarmsWriter) Put(a Alarm) error {
 	a.RingOn = slices.Clone(a.RingOn)
 	// A date belongs to a one-off only: an alarm set to repeat keeps none, or setting it back to once
@@ -293,7 +365,11 @@ func (w AlarmsWriter) Put(a Alarm) error {
 	}
 	return w.st.Update(func(c *Config) {
 		if i := slices.IndexFunc(c.Alarms.List, func(x Alarm) bool { return x.ID == a.ID }); i >= 0 {
+			old := c.Alarms.List[i]
 			c.Alarms.List[i] = a
+			if old.Hour != a.Hour || old.Minute != a.Minute {
+				c.Alarms.Skipped = slices.DeleteFunc(c.Alarms.Skipped, func(x Skip) bool { return x.ID == a.ID })
+			}
 			return
 		}
 		c.Alarms.List = append(c.Alarms.List, a)

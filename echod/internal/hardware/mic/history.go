@@ -19,8 +19,33 @@ const History = 250 * time.Millisecond
 // score the word at all.
 const Confirming = 2 * time.Second
 
+// ConfirmHistory is how far before the device's own candidate score a turn confirmed by Home Assistant
+// reaches (#832): a wake word heard faintly enough to stay under the device's threshold can peak on Home
+// Assistant's engine late in the two seconds openWatch sent it, after the first words of the request
+// ("turn off...") were already spoken, and 250 ms before the local ask left those words in the wake word
+// stage instead of speech-to-text. Kept inside Confirming, and clamped to when the device last made a
+// sound or lent the microphones out.
+const ConfirmHistory = 1750 * time.Millisecond
+
+// CandidateFor is the longest an utterance stays a wake word candidate before detect asks about it
+// anyway (detect's CandidateFor, which is this). Here so voice, which detect imports, can read it too.
+const CandidateFor = 600 * time.Millisecond
+
+// Held is how far back a turn can reach after a wake word held back while another device asked Home
+// Assistant about one it was not sure of (feature/nearest, #685, #832), or while Home Assistant took its
+// time to confirm one this device was not sure of (#795): the pre-ask audio, the word, the wait, and the
+// request said straight after the word.
+//
+// The longest such wait is the candidate settling (CandidateFor, 0.6 s), Home Assistant's
+// engine starting and hearing it (voice's confirmStartFor and confirmFor, 2 s and 3 s) and the devices
+// deciding which answers (voice's decideMost, 2.5 s), and the turn then reaches ConfirmHistory before the
+// candidate: 9.85 s. At four seconds a confirm that came late lost the lead-in and then the first words
+// of the request. The ring is 16 kHz mono int16, 32 KB a second, and there is one (the one Source), so
+// ten seconds costs 320 KB, 192 KB more than four did, which a Dot's 512 MB does not notice.
+const Held = 10 * time.Second
+
 // The ring holds the longest of these, whatever is being sent of it.
-const historySamples = 2 * Rate
+const historySamples = int(Held/time.Second) * Rate
 
 // history is a ring of the most recently captured mono samples.
 type history struct {

@@ -45,6 +45,15 @@ type Microphone struct {
 	// television's words keep from ending.
 	EndPause int `json:"end_pause,omitempty"`
 
+	// PrerollWithSound sends a turn the 250 ms before the wake word was heard even when a wake sound
+	// plays, as a turn with no sound gets them. Off, which is the default, a turn with a sound starts
+	// where the word was heard, so the end of the wake word is not taken for the start of the request
+	// (#445). On is for a request said in one breath with the wake word, which can start before the word
+	// was heard: its first syllables are otherwise lost (a request to play an artist reached
+	// speech-to-text as its last two syllables). It needs Cancel: without it the turn waits the sound out
+	// and sends no history.
+	PrerollWithSound bool `json:"preroll_with_sound,omitempty"`
+
 	// Noise measures how loud the room is for the ambient noise sensor. Off unless somebody turns it on:
 	// it is a new use of the microphones, even if only a number leaves them.
 	Noise bool `json:"noise,omitempty"`
@@ -214,6 +223,11 @@ func (w MicrophoneWriter) DeviceEnds(v bool) error {
 	return w.st.Update(func(c *Config) { c.Microphone.PipelineEnds = !v })
 }
 
+// PrerollWithSound is whether a turn with a wake sound keeps the 250 ms before the wake word.
+func (w MicrophoneWriter) PrerollWithSound(v bool) error {
+	return w.st.Update(func(c *Config) { c.Microphone.PrerollWithSound = v })
+}
+
 // EndPause is how long the speaker has to stay quiet before the device ends a turn, in tenths of a
 // second.
 func (w MicrophoneWriter) EndPause(tenths int) error {
@@ -284,6 +298,10 @@ const (
 	// MixBeamformer is the fixed beamformer the device shipped with, whose per-band coefficients are
 	// on the device and were tuned on this enclosure.
 	MixBeamformer Mixing = "beamformer"
+
+	// MixSuperdirective steers superdirective weights, computed from the array's measured geometry,
+	// at whichever direction speech comes from.
+	MixSuperdirective Mixing = "superdirective"
 )
 
 // Label is how the setting is shown.
@@ -297,6 +315,8 @@ func (m Mixing) Label() string {
 		return "Delay and sum"
 	case MixBeamformer:
 		return "Beamformer"
+	case MixSuperdirective:
+		return "Superdirective beam"
 	}
 	return string(m)
 }

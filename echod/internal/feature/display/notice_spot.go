@@ -19,6 +19,7 @@ import (
 // does not, and the notification is not counted as having lit it. It reports whether the face is on.
 func (d *Display) noticeLights(on, night bool) bool {
 	n, up := notify.Get().Showing()
+	night = night && !n.Critical // a critical one lights the face at night too
 	if !up || night {
 		return on
 	}
@@ -31,6 +32,12 @@ func (d *Display) noticeLights(on, night bool) bool {
 	}
 	if !on {
 		d.apply(true, d.ceilingOrDefault(), false)
+		if n.Critical {
+			// Under d.mu: on the Spot this runs on notify's listener, and the frame loop reads it.
+			d.mu.Lock()
+			d.critWoke = n.ID // dark again once it is gone (followCriticalLight)
+			d.mu.Unlock()
+		}
 	}
 	return true
 }
@@ -39,13 +46,14 @@ func (d *Display) noticeLights(on, night bool) bool {
 // view is up, otherwise the card's. A camera view somebody asked for is on top of a card and owns the
 // touches, so with one up there is nothing a touch could release.
 func noticeID() string {
-	if v, up := home.Get().Camera(); up {
+	holding := addonHoldingNow()
+	if v, up := home.Get().Camera(); up && !holding {
 		if v.Caption != nil && !v.OverPlain {
 			return v.Caption.ID
 		}
 		return "" // a camera, or a notification's picture over one that was up anyway, is not held back
 	}
-	if n, up := notify.Get().Showing(); up {
+	if n, up := notify.Get().Showing(); up && (!holding || keptOverHeld(n)) {
 		return n.ID
 	}
 	return ""
@@ -53,6 +61,12 @@ func noticeID() string {
 
 // gateNotice holds back a notification's card at night until a touch has released it.
 func (d *Display) gateNotice(s *roundScene, night bool) {
+	// A critical notification is not held: it rings, and is drawn as by day (notify/buttons.go). One with
+	// buttons is not drawn on the night clock, which has no room for them.
+	night = night && !s.notification.Critical
+	if len(s.notification.Buttons) > 0 {
+		s.nightInfo = false
+	}
 	if night && s.nightInfo && s.showNotification {
 		// Night clock shows Next up and notifications: not held; the night clock shows it in the night's
 		// tone (render_night_spot.go), and a tap puts it away.

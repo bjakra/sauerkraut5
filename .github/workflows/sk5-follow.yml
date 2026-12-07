@@ -89,17 +89,20 @@ jobs:
         run: |
           set -euo pipefail
           . sk5/techo5.env
+          . tools/linux/gpu-rootfs.base
           git config user.name 'github-actions[bot]'
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
           git remote add techo5 "https://github.com/$TECHO5_REPO.git"
           git fetch -q --no-tags techo5 "refs/tags/${{ steps.what.outputs.tag }}:refs/tags/${{ steps.what.outputs.tag }}"
+          git rev-parse -q --verify "$BASE_VERSION^{commit}" > /dev/null || \
+            git fetch -q --no-tags techo5 "refs/tags/$BASE_VERSION:refs/tags/$BASE_VERSION"
           flags=
           [ "${{ inputs.patches }}" != true ] || flags=--patches
-          sk5/follow.sh "${{ steps.what.outputs.tag }}" out/follow $flags
-          result=$(cat out/follow/result)
+          sk5/follow.sh "${{ steps.what.outputs.tag }}" "$RUNNER_TEMP/follow" $flags
+          result=$(cat "$RUNNER_TEMP/follow/result")
           echo "result=$result" >> "$GITHUB_OUTPUT"
-          echo "tags=$(cat out/follow/tags)" >> "$GITHUB_OUTPUT"
-          { echo "### $result"; cat out/follow/notes.md; } >> "$GITHUB_STEP_SUMMARY"
+          echo "tags=$(cat "$RUNNER_TEMP/follow/tags")" >> "$GITHUB_OUTPUT"
+          { echo "### $result"; cat "$RUNNER_TEMP/follow/notes.md"; } >> "$GITHUB_STEP_SUMMARY"
           [ "$result" != failed ] || { echo "::error::the fork's core does not fit TECHO5 ${{ steps.what.outputs.tag }}: nothing published"; exit 1; }
           if [ "${{ steps.what.outputs.tag }}" != "$(. tools/linux/gpu-rootfs.base && echo "$BASE_VERSION")" ]; then
             sk5/base.sh "${{ steps.what.outputs.tag }}"
@@ -169,7 +172,7 @@ jobs:
               echo "**Prerelease: a part of the fork is left out.** No unit installs this by itself."
             fi
             echo
-            cat out/follow/notes.md
+            cat "$RUNNER_TEMP/follow/notes.md"
             echo
             echo "Units running the fork find this within a day (Home Assistant's update card). By hand: copy the file to /data/techo5-linux on the unit, then \`slotctl install <file> && reboot\`."
           } > out/notes.md

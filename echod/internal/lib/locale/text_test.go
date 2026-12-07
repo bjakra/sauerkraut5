@@ -182,7 +182,7 @@ func TestJapaneseDatesAndWeather(t *testing.T) {
 
 // completeCatalogs are the screen languages translated in full. A key added to uiEnglish has to be
 // added to each of them too, or that line shows in English on their screens.
-var completeCatalogs = []string{"de", "fr", "gl", "it", "ja", "tr"}
+var completeCatalogs = []string{"ca", "ca-valencia", "de", "es", "fr", "gl", "it", "ja", "pl", "ro", "tr"}
 
 func TestCompleteCatalogsHaveEveryKey(t *testing.T) {
 	for _, lang := range completeCatalogs {
@@ -238,7 +238,7 @@ func TestSkipWords(t *testing.T) {
 	if got := Text("es", "sunrise_skip_action"); got != "Omitir" {
 		t.Errorf("es action is %q", got)
 	}
-	if got := one("es", "sunrise_skip_done"); got != "Omitida la alarma de las %s" {
+	if got := one("es", "sunrise_skip_done"); got != "Omitida: la alarma de las %s" {
 		t.Errorf("es done is %q", got)
 	}
 	if got := one("es", "sunrise_skip_refused"); got != "No se pudo omitir la alarma de las %s" {
@@ -272,5 +272,184 @@ func TestSkipWords(t *testing.T) {
 	check("de")
 	if got := Text("de", "sunrise_skip_done"); got != "Übersprungen: der Alarm um %s" {
 		t.Errorf("de done is %q", got)
+	}
+}
+
+// Words that were once written into the drawing code: in every catalog, the partial ones too, so no
+// screen shows them in English.
+func TestOnceHardcodedWordsAreInEveryCatalog(t *testing.T) {
+	keys := []string{"popup_started", "popup_in_a_minute", "popup_in_d_minutes", "popup_in_an_hour", "popup_at_s",
+		"reminder_untitled", "hint_no_start", "hint_favorite", "hint_no_home", "hint_play_failed", "hint_dropping",
+		"hint_unplayable", "call_muted", "silenced", "press_again_to_snooze_d_min"}
+	for key := range uiEnglish {
+		if strings.HasPrefix(key, "clock_style_") && key != "clock_style_label" && key != "clock_style_description" {
+			keys = append(keys, key)
+		}
+	}
+	for lang, catalog := range uiTranslations {
+		for _, key := range keys {
+			if catalog[key] == "" {
+				t.Errorf("%s: no %s", lang, key)
+			}
+		}
+	}
+}
+
+// First run's words on the screen (the firstrun_ keys): each one drawn is in uiEnglish, each one in
+// uiEnglish is drawn, and every catalog, the partial ones too, has them all, so a screen in another
+// language never walks somebody through setting it up in English.
+func TestFirstRunWordsAreInEveryCatalog(t *testing.T) {
+	drawn := map[string]bool{}
+	paths, err := filepath.Glob("../../feature/display/*.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range paths {
+		f, err := parser.ParseFile(token.NewFileSet(), path, nil, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ast.Inspect(f, func(n ast.Node) bool {
+			call, ok := n.(*ast.CallExpr)
+			if !ok || len(call.Args) != 1 {
+				return true
+			}
+			if name, ok := call.Fun.(*ast.Ident); !ok || name.Name != "tr" {
+				return true
+			}
+			if lit, ok := call.Args[0].(*ast.BasicLit); ok {
+				if key, err := strconv.Unquote(lit.Value); err == nil && strings.HasPrefix(key, "firstrun_") {
+					drawn[key] = true
+				}
+			}
+			return true
+		})
+	}
+	if len(drawn) == 0 {
+		t.Fatal("no firstrun_ key is drawn")
+	}
+	var keys []string
+	for key := range uiEnglish {
+		if strings.HasPrefix(key, "firstrun_") {
+			keys = append(keys, key)
+		}
+	}
+	slices.Sort(keys)
+	for key := range drawn {
+		if _, ok := uiEnglish[key]; !ok {
+			t.Errorf("%s is drawn but not in uiEnglish", key)
+		}
+	}
+	for _, key := range keys {
+		if !drawn[key] {
+			t.Errorf("%s is in uiEnglish but nothing draws it", key)
+		}
+	}
+	for _, lang := range []string{"es", "fr", "gl", "it", "nl", "ja", "de", "tr"} {
+		if _, ok := uiTranslations[lang]; !ok {
+			t.Errorf("%s: no catalog", lang)
+		}
+	}
+	for lang, catalog := range uiTranslations {
+		for _, key := range keys {
+			if catalog[key] == "" {
+				t.Errorf("%s: no %s", lang, key)
+			}
+		}
+	}
+}
+
+// A muted call is its microphone off, not the sound: French and Italian say so (ui_muted there reads
+// as the sound off).
+func TestAMutedCallSaysTheMicrophone(t *testing.T) {
+	for _, lang := range []string{"fr", "it"} {
+		if got := Text(lang, "call_muted"); !strings.HasPrefix(got, "Micro") || got == Text(lang, "ui_muted") {
+			t.Errorf("%s: a muted call says %q", lang, got)
+		}
+	}
+}
+
+// The setup page's words (the web_ keys, #818): every key the page names is in uiEnglish, none is read
+// as the package starts (a change of the screen's language has to show on the next page), and every
+// catalog, the partial ones too, has them all, so a setup page in another language is all in it.
+func TestSetupPageKeys(t *testing.T) {
+	paths, err := filepath.Glob("../../feature/setup/*.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	named := map[string]bool{}
+	for _, path := range paths {
+		if strings.HasSuffix(path, "_test.go") {
+			continue
+		}
+		f, err := parser.ParseFile(token.NewFileSet(), path, nil, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ast.Inspect(f, func(n ast.Node) bool {
+			if lit, ok := n.(*ast.BasicLit); ok && lit.Kind == token.STRING {
+				if s, err := strconv.Unquote(lit.Value); err == nil && strings.HasPrefix(s, "web_") {
+					named[s] = true
+					if _, ok := uiEnglish[s]; !ok {
+						t.Errorf("%s: unknown setup page key %q", path, s)
+					}
+				}
+			}
+			return true
+		})
+		for _, decl := range f.Decls {
+			declaration, ok := decl.(*ast.GenDecl)
+			if !ok {
+				continue
+			}
+			ast.Inspect(declaration, func(child ast.Node) bool {
+				if call, ok := child.(*ast.CallExpr); ok {
+					if name, ok := call.Fun.(*ast.Ident); ok && (name.Name == "tr" || name.Name == "trf" || name.Name == "trAttr" || name.Name == "trJS") {
+						t.Errorf("%s: the page's words must be read when it is drawn, not as the package starts", path)
+					}
+				}
+				return true
+			})
+		}
+	}
+	if len(named) == 0 {
+		t.Fatal("the setup page names no web_ key")
+	}
+	keys := Keys("web_")
+	for _, key := range keys {
+		if !named[key] {
+			t.Errorf("%s is in uiEnglish but the setup page never names it", key)
+		}
+	}
+	for lang, catalog := range uiTranslations {
+		var missing []string
+		for _, key := range keys {
+			if catalog[key] == "" {
+				missing = append(missing, key)
+			}
+		}
+		if len(missing) > 0 {
+			t.Errorf("%s: %d setup page keys not translated: %s", lang, len(missing), strings.Join(missing, " "))
+		}
+	}
+}
+
+// A translation of the setup page's words is written into the page as it is, so it has the English's
+// markup, tag for tag in the same order, and no other: a stray < or a lost </b> would break the page.
+func TestSetupPageTranslationsKeepTheMarkup(t *testing.T) {
+	tags := regexp.MustCompile(`<[^<>]*>`)
+	for lang, catalog := range uiTranslations {
+		for _, key := range Keys("web_") {
+			value, english := catalog[key], uiEnglish[key]
+			if value == "" {
+				continue
+			}
+			if !reflect.DeepEqual(tags.FindAllString(english, -1), tags.FindAllString(value, -1)) {
+				t.Errorf("%s/%s: the markup differs from the English: %q", lang, key, value)
+			}
+			if strings.Count(value, "<") != strings.Count(english, "<") || strings.Count(value, ">") != strings.Count(english, ">") {
+				t.Errorf("%s/%s: a < or > the English does not have: %q", lang, key, value)
+			}
+		}
 	}
 }

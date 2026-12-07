@@ -41,6 +41,9 @@ func (d *Display) openDrawer(tab int) {
 func (d *Display) closeDrawer() {
 	d.mu.Lock()
 	d.drawer, d.drawerPick = false, ""
+	// Whatever puts the drawer away for a page of its own (the settings, the dashboard, a page Home
+	// Assistant asked for) takes a panel's apps list down with it, so it does not come back after.
+	d.appsPop = false
 	d.mu.Unlock()
 	slog.Info("drawer closed")
 	d.wake()
@@ -56,9 +59,9 @@ func (d *Display) drawerGesture(g touch.Gesture) {
 	case touch.SwipeRight:
 		d.closeDrawer()
 	case touch.SwipeUp, touch.SwipeDown:
-		by := notchPx
+		by := d.r.s(notchPx)
 		if g.Kind == touch.SwipeDown {
-			by = -notchPx
+			by = -by
 		}
 		cardMax, pickMax := d.r.scrollLimits()
 		d.mu.Lock()
@@ -121,6 +124,10 @@ func (d *Display) drawerRowTap(id string) {
 		d.todoTap(id)
 		return
 	}
+	if addon, ok := strings.CutPrefix(id, "addon:"); ok {
+		d.addonTileTap(addon)
+		return
+	}
 	kind, n, ok := strings.Cut(id, ":")
 	i, err := strconv.Atoi(n)
 	if !ok || err != nil || i < 0 {
@@ -167,6 +174,11 @@ func (d *Display) drawerRowTap(id string) {
 			home.Get().Stop()
 			return
 		}
+		// And the page for a station is the one it will play on, at once: the clock used to stay up
+		// until the sound came, with nothing to say the tap was taken (radioStarting).
+		d.mu.Lock()
+		d.radioTapped, d.away = time.Now(), false
+		d.mu.Unlock()
 		home.Get().Play(rows[i])
 	}
 }

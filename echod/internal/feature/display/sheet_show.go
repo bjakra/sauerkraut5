@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/HuskerMinion/techo5/echod/internal/config"
 	"github.com/HuskerMinion/techo5/echod/internal/feature/home"
@@ -62,7 +63,7 @@ func themeRows() []settingRow {
 		theme, colors = tr("skin_keeps"), tr("skin_keeps")
 	}
 	return []settingRow{
-		{id: "theme", label: themeRowLabel(), sub: theme, kind: ctlChoice, value: current().name},
+		{id: "theme", label: themeRowLabel(), sub: theme, kind: ctlChoice, value: themeLabel(current().name)},
 		{id: "colors", label: tr("ui_custom_colors"), sub: colors, kind: ctlButton, button: tr("ui_edit")},
 	}
 }
@@ -95,7 +96,7 @@ func colorsCard() cardView {
 		actions: []headerAction{{id: "colorsdone", label: tr("done"), style: btnPrimary}},
 	}
 	for role := range roles {
-		v.rows = append(v.rows, settingRow{id: "role:" + strconv.Itoa(role), label: roleNames[role], kind: ctlSwatches, role: role})
+		v.rows = append(v.rows, settingRow{id: "role:" + strconv.Itoa(role), label: roleLabel(role), kind: ctlSwatches, role: role})
 	}
 	return v
 }
@@ -121,7 +122,7 @@ func devicePicker(id string, sv sheetView) (pickerView, bool) {
 			if name == customName {
 				p.cur = len(p.opts)
 			}
-			p.opts = append(p.opts, customName)
+			p.opts = append(p.opts, tr("ui_custom"))
 			p.swatches = append(p.swatches, [2]color.RGBA{c.colors[roleGround], c.colors[roleAccent]})
 		}
 		return p, true
@@ -211,3 +212,47 @@ func (d *Display) showForecast() { d.ShowWeather(false) }
 func restartNow() { restart() }
 
 func atNightSubText() string { return tr("night_description_show") }
+
+func micOffSubText() string      { return tr("red_mute_light_still_shows") }
+func muteRingRows() []settingRow { return nil }
+
+// roleLabel is a role's name in the screen's language, read when a row is drawn. Only the Show draws the theme rows.
+func roleLabel(role int) string {
+	switch role {
+	case roleGround:
+		return tr("ui_role_ground")
+	case roleAccent:
+		return tr("ui_role_accent")
+	case roleText:
+		return tr("ui_role_text")
+	case roleDim:
+		return tr("ui_role_dim")
+	}
+	return tr("ui_role_rules")
+}
+
+// sheetIdleLocked closes the settings screen once nobody has touched it for sheetIdle, as the Spot's
+// does (#799); relockOnClose then puts the lock back on, as for Done. Never in the middle of something:
+// the PIN pad up over it, an alarm open in its editor, the custom colors editor, a finger dragging the
+// page, or the Wi-Fi pages (with their keyboard and the address form) and the camera test opened from
+// it, all of which count as being touched. A second tap on Restart or Forget is due within
+// restartWindow of the first, long before this. Caller holds d.mu.
+func (d *Display) sheetIdleLocked(now time.Time) {
+	if !d.sheet {
+		d.sheetAt = time.Time{}
+		return
+	}
+	busy := pinIsOpen() || d.draft != nil || d.colors || d.dragging || d.wifiOpen || d.camtest != nil
+	if d.sheetAt.IsZero() || busy {
+		d.sheetAt = now
+	}
+	if d.touchedAt.After(d.sheetAt) {
+		d.sheetAt = d.touchedAt
+	}
+	if now.Sub(d.sheetAt) <= sheetIdle {
+		return
+	}
+	d.sheet, d.sheetAt = false, time.Time{}
+	d.restartArm, d.picker, d.cardScroll, d.pickScroll, d.colors = time.Time{}, "", 0, 0, false
+	slog.Info("settings sheet: closed, left alone")
+}

@@ -151,3 +151,61 @@ func TestAcceptedAsPeripheral(t *testing.T) {
 		t.Error("a short packet was changed")
 	}
 }
+
+// LE Read Local Supported Features: extended and periodic advertising are hidden, the rest is kept, and
+// other events pass untouched.
+func TestHideExtAdv(t *testing.T) {
+	feat := []byte{0x04, 0x0e, 0x0c, 0x01, 0x03, 0x20, 0x00, 0xff, 0x79, 0x01, 0, 0, 0, 0, 0}
+	if !hideExtAdv(feat) {
+		t.Fatal("the features were not changed")
+	}
+	if feat[8] != 0x49 || feat[7] != 0xff || feat[9] != 0x01 {
+		t.Errorf("features % x", feat[7:])
+	}
+	if hideExtAdv(feat) {
+		t.Error("changed again with nothing left to hide")
+	}
+	failed := []byte{0x04, 0x0e, 0x0c, 0x01, 0x03, 0x20, 0x01, 0xff, 0x79, 0x01, 0, 0, 0, 0, 0}
+	other := []byte{0x04, 0x0e, 0x0c, 0x01, 0x04, 0x10, 0x00, 0xff, 0x79, 0x01, 0, 0, 0, 0, 0}
+	for _, p := range [][]byte{failed, other, evt} {
+		before := append([]byte(nil), p...)
+		if hideExtAdv(p) || !bytes.Equal(p, before) {
+			t.Errorf("% x was changed", before)
+		}
+	}
+}
+
+// Read Local Supported Commands: the extended scan and create connection commands are hidden, the
+// rest of octet 37 and every other octet kept, and other events pass untouched.
+func TestHideExtScan(t *testing.T) {
+	cmds := func(status byte) []byte {
+		p := append([]byte{0x04, 0x0e, 0x44, 0x01, 0x02, 0x10, status}, make([]byte, 64)...)
+		for i := range 64 {
+			p[7+i] = 0xff
+		}
+		return p
+	}
+	p := cmds(0)
+	if !hideExtScan(p) {
+		t.Fatal("the commands were not changed")
+	}
+	if p[7+37] != 0x1f {
+		t.Errorf("octet 37 = %#x, want 0x1f", p[7+37])
+	}
+	for i := range 64 {
+		if i != 37 && p[7+i] != 0xff {
+			t.Errorf("octet %d changed to %#x", i, p[7+i])
+		}
+	}
+	if hideExtScan(p) {
+		t.Error("changed again with nothing left to hide")
+	}
+	failed := cmds(1)
+	short := cmds(0)[:7+37]
+	for _, q := range [][]byte{failed, short, evt} {
+		before := append([]byte(nil), q...)
+		if hideExtScan(q) || !bytes.Equal(q, before) {
+			t.Errorf("% x was changed", before)
+		}
+	}
+}
