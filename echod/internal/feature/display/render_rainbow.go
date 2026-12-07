@@ -123,7 +123,7 @@ func (r *renderer) rainbowTurn(s scene) {
 	}
 	r.rainbowReused = false
 	at := r.rainbowFinish(s, rainbow.Faces{Heard: r.tiny, Reply: r.small}) // on the GPU where it can be (rainbow_gpu.go)
-	r.packOverRainbow(s, at) // an add-on's pictures over the turn (render_pack_over.go)
+	r.packOverRainbow(s, at)                                             // an add-on's pictures over the turn (render_pack_over.go)
 	r.setCaptionsAt(at)
 	if !r.rainbow.Busy() && !r.rainbow.Active() {
 		r.rainbowPageOK = false

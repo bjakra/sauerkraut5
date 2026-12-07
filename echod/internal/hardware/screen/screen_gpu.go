@@ -133,6 +133,7 @@ func (d *Device) gpuWants() bool {
 	g := &d.gpuPath
 	return !d.closing && g.disp != nil && !g.retryAt.IsZero() && !time.Now().Before(g.retryAt)
 }
+
 // pageOnShow reads again which page of the framebuffer is on show. Where the helper draws on the
 // framebuffer's own pages (the 1st gen Show 5, whose kernel has no DRM for it to take the panel with) it
 // pans between them as Present does, so the page this last showed need not be the one showing now, and
@@ -160,6 +161,7 @@ func pageAt(yoffset uint32, panelH, pages int) (int, bool) {
 	}
 	return int(page), true
 }
+
 // gpuSource is what the GPU path shows: the canvas, or, with a filter on, the canvas through it into
 // the display's staging picture, so the helper reads the filtered rows where they were written.
 func (d *Device) gpuSource() *image.RGBA {

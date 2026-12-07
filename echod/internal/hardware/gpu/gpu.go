@@ -801,6 +801,7 @@ func (d *Display) Sync() error {
 
 // errFrameLost is a frame given ahead to a helper that is gone.
 var errFrameLost = errors.New("gpu: the frame given ahead went with the helper that had it")
+
 // OP_PRESENT's flags.
 const (
 	presentMeasure = 1
