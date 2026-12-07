@@ -86,7 +86,7 @@ echo "== daemon $(sha256sum "$STAGE/techo5" | cut -d' ' -f1), gpu $(sha256sum "$
 
 echo "== laying them into $(basename "$BASE")"
 docker run --rm --platform linux/amd64 -v "$STAGE:/stage" docker.io/amd64/alpine:3.24 sh -ec '
-	apk add -q --no-cache tar >/dev/null
+	apk add -q --no-cache --upgrade tar apk-tools >/dev/null
 	R=/root-fs
 	mkdir $R
 	tar --numeric-owner -xpzf /stage/base.tar.gz -C $R
@@ -98,15 +98,23 @@ docker run --rm --platform linux/amd64 -v "$STAGE:/stage" docker.io/amd64/alpine
 	[ -z "$(ls -A $R/vendor 2>/dev/null)" ] || { echo "the base carries a vendor tree: a development image, not one to build on" >&2; exit 1; }
 	install -m 755 /stage/techo5 $R/usr/local/bin/techo5
 	install -m 755 /stage/techo5-gpu $R/usr/local/bin/techo5-gpu
-	# What Mesa links to, as mkrootfs.sh adds it; all but libdrm are in a release already. No package
-	# script is run (there is no emulation here to run one with), and none of these has any.
-	apk --root $R --arch armv7 --no-cache --no-scripts add libdrm expat zlib zstd-libs libstdc++ libgcc
+	# What Mesa links to, as mkrootfs.sh adds it; in v1.6.66+ all of them are in the release already.
+	# No package script is run (there is no emulation here to run one with), and none of these has any.
+	need=
+	for p in libdrm expat zlib zstd-libs libstdc++ libgcc; do
+		grep -q "^${p}-[0-9]" $R/etc/techo5-packages 2>/dev/null || need="$need $p"
+	done
+	if [ -n "$need" ]; then
+		apk --root $R --arch armv7 --no-cache --no-scripts add $need
+	fi
 	rm -f $R/usr/lib/libgallium-*.so
 	tar --numeric-owner -xzf /stage/mesa.tar.gz -C $R
 	mkdir -p $R/usr/share/licenses/mesa
 	cp -r /stage/licenses/mesa/. $R/usr/share/licenses/mesa/
 	find $R/usr/share/licenses/mesa -type f -exec chmod 644 {} +
-	apk --root $R --arch armv7 info -v | sort > $R/etc/techo5-packages
+	if [ -n "$need" ]; then
+		apk --root $R --arch armv7 info -v | sort > $R/etc/techo5-packages
+	fi
 	cp /stage/release $R/etc/techo5-release
 	chmod 644 $R/etc/techo5-release
 	tar --numeric-owner -czf /stage/out.tar.gz -C $R .
