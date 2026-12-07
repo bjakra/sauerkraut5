@@ -17,7 +17,7 @@ import (
 // Everything of it is in files of its own. TECHO5's files carry one call each where it hooks in: the
 // frame's start (renderer.draw: sk5Begin), before a frame is drawn (Display.frame: sk5Frame), its
 // present (sk5Present), a screenshot (sk5Shot), the pace of the next frame (sk5Next), and the places a
-// part is drawn (skyOver, rainbowFinish, rainbowCanvasKept, glowDrawn, lyricsLeft). Its state is kept
+// part is drawn (sk5SkyOver, rainbowFinish, rainbowCanvasKept, glowDrawn, lyricsLeft). Its state is kept
 // here, by renderer and by Display, not in their structs, so that no hook depends on another having
 // gone in: a hook missing is a part drawn by the cores as before. Each part can be built without
 // (sk5_no_rainbow, sk5_no_glow, sk5_no_sky, sk5_no_lyrics), its calls then going to the cores.
@@ -162,9 +162,9 @@ func (d *Display) sk5Next(s scene, now time.Time) (time.Duration, bool) {
 	return 0, false
 }
 
-// skyOver is the weather's sky for a frame: left to the GPU when it may be (weather_gpu.go), else
+// sk5SkyOver is the weather's sky for a frame: left to the GPU when it may be (weather_gpu.go), else
 // drawn by the cores now.
-func (r *renderer) skyOver(fx skyFx, t time.Time, area, strike image.Rectangle) {
+func (r *renderer) sk5SkyOver(fx skyFx, t time.Time, area, strike image.Rectangle) {
 	if fx == fxNone || !r.skyLeave(fx, t, area, strike) {
 		r.sky(fx, t, area, strike)
 	}

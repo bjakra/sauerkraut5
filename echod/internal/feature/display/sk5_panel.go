@@ -19,7 +19,7 @@ func (d *Display) sk5Shot(shot *image.RGBA)                       {}
 func (d *Display) sk5Next(s scene, now time.Time) (time.Duration, bool) {
 	return 0, false
 }
-func (r *renderer) skyOver(fx skyFx, t time.Time, area, strike image.Rectangle) {
+func (r *renderer) sk5SkyOver(fx skyFx, t time.Time, area, strike image.Rectangle) {
 	r.sky(fx, t, area, strike)
 }
 func (r *renderer) rainbowFinish(s scene, f rainbow.Faces) image.Rectangle {

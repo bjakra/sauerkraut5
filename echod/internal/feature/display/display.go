@@ -3577,6 +3577,40 @@ func (d *Display) frame() (next time.Duration) {
 	} else {
 		d.deckDrawn = key
 	}
+	// The plain clock as the last frame that drew it whole, and nothing woke the loop since: a frame
+	// that only moves the weather art's rain or snow lays it over the frame kept then (skyAgain), and
+	// one with nothing moving is not drawn at all. Whole again at least every artStep, when the art's
+	// clouds move on anyway, so nothing the key misses stays wrong for longer than that.
+	// The key is worked out once a second: it is the whole scene printed, which a Skylight takes about
+	// 9 ms over, too much for each of the sky's eight frames a second. Within the second, what wakes
+	// the loop draws whole anyway, and nothing else the key holds changes faster than the second.
+	ckey := ""
+	if d.clockUp && !d.poked {
+		if now.Unix() != d.clockKeyAt {
+			d.clockKey, d.clockKeyAt = clockFrameKey(s), now.Unix()
+		}
+		ckey = d.clockKey
+		if rainbowHere(s) && d.r.rainbow.Busy() {
+			ckey = "" // Rainbow's light still going out over the clock
+		}
+	} else {
+		d.clockKeyAt = 0
+	}
+	if d.clockKept(ckey, now, d.dev) {
+		if !d.r.skyKept {
+			d.answerShots()
+			d.calmNext = time.Until(now.Truncate(idleFrame).Add(idleFrame))
+			return d.calmNext
+		}
+		if d.r.skyAgain(s) {
+			if err := d.dev.Present(); err != nil {
+				slog.Warn("presenting the frame failed", "err", err)
+			}
+			d.answerShots()
+			d.calmNext = skyPace(artFxFrame, time.Since(began))
+			return d.calmNext
+		}
+	}
 	d.clockDrawn, d.clockDrawnAt = ckey, now
 	d.sk5Frame() // what of the frame the GPU may draw (sk5.go)
 	d.r.draw(s)

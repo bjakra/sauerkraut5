@@ -69,7 +69,7 @@ type skyGPU struct {
 	sets  [4]*gpu.Items
 }
 
-// skyLeave leaves the frame's sky to the GPU, if it may take it (sk5.go's skyOver).
+// skyLeave leaves the frame's sky to the GPU, if it may take it (sk5.go's sk5SkyOver).
 func (r *renderer) skyLeave(fx skyFx, t time.Time, area, strike image.Rectangle) bool {
 	x := r.sk5()
 	if !x.gpuOK || r.sk5Refused("sky", false) {

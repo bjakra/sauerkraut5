@@ -979,7 +979,7 @@ func (r *renderer) draw(s scene) {
 	if s.showWeather {
 		r.weatherPageKept(s)
 		// The bolt strikes in the gap between today's reading and the five days.
-		r.skyOver(s.sky, s.now, r.dst.Rect, image.Rect(r.w/2-r.s(80), r.s(70), r.w/2-r.s(10), r.s(400))) // sk5.go
+		r.sk5SkyOver(s.sky, s.now, r.dst.Rect, image.Rect(r.w/2-r.s(80), r.s(70), r.w/2-r.s(10), r.s(400))) // sk5.go
 		r.footer(s)
 		if s.showVolume {
 			r.volumeBar(s)
