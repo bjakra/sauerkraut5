@@ -4,8 +4,10 @@ package display
 
 import (
 	"image"
+	"runtime"
 	"sync"
 	"time"
+	"weak"
 
 	"github.com/HuskerMinion/techo5/echod/internal/hardware/gpu"
 )
@@ -52,28 +54,40 @@ type sk5Display struct {
 
 var (
 	sk5Mu sync.Mutex
-	sk5Rs = map[*renderer]*sk5Renderer{}
-	sk5Ds = map[*Display]*sk5Display{}
+	sk5Rs = map[weak.Pointer[renderer]]*sk5Renderer{}
+	sk5Ds = map[weak.Pointer[Display]]*sk5Display{}
 )
 
 func (r *renderer) sk5() *sk5Renderer {
+	k := weak.Make(r)
 	sk5Mu.Lock()
 	defer sk5Mu.Unlock()
-	x := sk5Rs[r]
+	x := sk5Rs[k]
 	if x == nil {
 		x = &sk5Renderer{}
-		sk5Rs[r] = x
+		sk5Rs[k] = x
+		runtime.AddCleanup(r, func(k weak.Pointer[renderer]) {
+			sk5Mu.Lock()
+			delete(sk5Rs, k)
+			sk5Mu.Unlock()
+		}, k)
 	}
 	return x
 }
 
 func (d *Display) sk5() *sk5Display {
+	k := weak.Make(d)
 	sk5Mu.Lock()
 	defer sk5Mu.Unlock()
-	x := sk5Ds[d]
+	x := sk5Ds[k]
 	if x == nil {
 		x = &sk5Display{}
-		sk5Ds[d] = x
+		sk5Ds[k] = x
+		runtime.AddCleanup(d, func(k weak.Pointer[Display]) {
+			sk5Mu.Lock()
+			delete(sk5Ds, k)
+			sk5Mu.Unlock()
+		}, k)
 	}
 	return x
 }

@@ -162,7 +162,8 @@ done
 
 # The tests, as TECHO5's and the fork's own: a failing one does not stop the build, it is a warning.
 TESTS=ok
-if ! (cd echod && go test -tags "$TAGS" ./... > "$OUT/test.log" 2>&1); then
+echo "follow: running go test -tags '$TAGS' ./..." >&2
+if ! (cd echod && go test -tags "$TAGS" ./... 2>&1 | tee "$OUT/test.log"); then
 	TESTS=failing
 	warn "tests failing: $(grep -E '^(--- FAIL|FAIL)' "$OUT/test.log" | head -8 | tr '\n' ';')"
 fi
